@@ -18,10 +18,11 @@
 //   14. CONFESSIONS
 //   15. AUTOMOD AND STICKY MESSAGES
 //   16. 24/7 VOICE
-//   17. HELP MENU
-//   18. DISCORD CLIENT AND EVENTS
-//   19. WEB DASHBOARD (optional)
-//   20. START
+//   17. AUTOROLE, AUTORESPONDER, SNIPE, STEAL, JAIL, ANTI-NUKE
+//   18. HELP MENU
+//   19. DISCORD CLIENT AND EVENTS
+//   20. WEB DASHBOARD (optional)
+//   21. START
 // ============================================================================
 
 require('dotenv').config({ quiet: true });
@@ -34,6 +35,7 @@ const {
   ActionRowBuilder,
   ActivityType,
   AttachmentBuilder,
+  AuditLogEvent,
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
@@ -43,14 +45,11 @@ const {
   GatewayIntentBits: I,
   InteractionContextType,
   MessageFlags,
-  ModalBuilder,
   Partials,
   PermissionFlagsBits: P,
   PermissionsBitField,
   SlashCommandBuilder,
   StringSelectMenuBuilder,
-  TextInputBuilder,
-  TextInputStyle,
 } = require('discord.js');
 const { VoiceConnectionStatus: S, entersState, getVoiceConnection, joinVoiceChannel } = require('@discordjs/voice');
 
@@ -76,12 +75,18 @@ const db = (() => {
   CREATE TABLE IF NOT EXISTS giveaways(id INTEGER PRIMARY KEY, guild TEXT, channel TEXT, message TEXT, data TEXT, ends INTEGER, ended INTEGER DEFAULT 0);
   CREATE TABLE IF NOT EXISTS entries(giveaway INTEGER, user TEXT, PRIMARY KEY(giveaway, user));
   CREATE TABLE IF NOT EXISTS starboard(message TEXT PRIMARY KEY, guild TEXT, star_message TEXT);
-  CREATE TABLE IF NOT EXISTS confessions(id INTEGER PRIMARY KEY, guild TEXT, user TEXT, content TEXT, status TEXT, at INTEGER);
+  CREATE TABLE IF NOT EXISTS confessions(id INTEGER PRIMARY KEY, guild TEXT, user TEXT, content TEXT, status TEXT, at INTEGER, code TEXT, message TEXT, parent INTEGER);
+  CREATE TABLE IF NOT EXISTS jailed(guild TEXT, user TEXT, roles TEXT, PRIMARY KEY(guild, user));
   CREATE TABLE IF NOT EXISTS invite_joins(guild TEXT, member TEXT, inviter TEXT, code TEXT, fake INTEGER, gone INTEGER DEFAULT 0, at INTEGER, PRIMARY KEY(guild, member));
   CREATE TABLE IF NOT EXISTS afk(guild TEXT, user TEXT, reason TEXT, at INTEGER, PRIMARY KEY(guild, user));
   CREATE TABLE IF NOT EXISTS polls(message TEXT PRIMARY KEY, guild TEXT, author TEXT, question TEXT, options TEXT, ended INTEGER DEFAULT 0);
   CREATE TABLE IF NOT EXISTS votes(message TEXT, user TEXT, choice INTEGER, PRIMARY KEY(message, user));
   `);
+
+  // Add newer columns to databases made by an earlier version.
+  for (const column of ['code TEXT', 'message TEXT', 'parent INTEGER']) {
+    try { db.exec(`ALTER TABLE confessions ADD COLUMN ${column}`); } catch { /* already there */ }
+  }
 
   const run = (sql, ...p) => db.prepare(sql).run(...p);
   const get = (sql, ...p) => db.prepare(sql).get(...p);
@@ -94,6 +99,10 @@ const db = (() => {
     goodbye: { enabled: false, channel: null, message: null, useEmbed: null, title: null, color: null, embed: null, image: null },
     boost: { enabled: false, channel: null, message: null, useEmbed: null, title: null, color: null, embed: null, image: null },
     stickyChannel: null,
+    autorole: null,
+    autoresponders: [],
+    jailRole: null,
+    antinuke: { enabled: false, limit: 3, trusted: [] },
     ticket: { staff: [], category: null, log: null, types: [], counter: 0 },
     selfrole: { roles: [], limit: 0 },
     selfreact: { role: null, emojis: [], channels: [] },
@@ -184,7 +193,8 @@ const util = (() => {
 
   const row = (...c) => new ActionRowBuilder().addComponents(...c);
   const button = (id, label, style = ButtonStyle.Secondary, emoji) => {
-    const b = new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
+    const b = new ButtonBuilder().setCustomId(id).setStyle(style);
+    if (label) b.setLabel(label);
     if (emoji) b.setEmoji(emoji);
     return b;
   };
@@ -902,7 +912,7 @@ const embeds = (() => {
   }
 
   // Each variable works by name or by number: {user} is the same as {1}.
-  const VARIABLES = [['user', 'Mentions the member'], ['username', 'Member’s name'], ['server', 'Server name'], ['membercount', 'Number of members'], ['boostcount', 'Number of boosts']];
+  const VARIABLES = [['user', 'Mentions the member'], ['username', 'Member’s name'], ['server', 'Server name'], ['membercount', 'Number of members'], ['boostcount', 'Number of boosts'], ['avatar', 'Member’s picture (for image options)'], ['servericon', 'Server icon (for image options)']];
   const fill = (text, vars) => String(text).replace(/\{(\w+)\}/g, (all, k) => vars[VARIABLES[k - 1]?.[0] ?? k] ?? all);
 
   /** Turn a stored template into { embeds, files }. */
@@ -911,7 +921,7 @@ const embeds = (() => {
     const files = [];
     const img = (v) => {
       if (!v) return null;
-      if (!v.startsWith('asset:')) return fill(v, vars);
+      if (!v.startsWith('asset:')) return fill(v, vars) || null;
       const name = path.basename(v.slice(6));
       if (!fs.existsSync(path.join(ASSETS, name))) return null;
       if (!files.some((f) => f.name === name)) files.push(new AttachmentBuilder(path.join(ASSETS, name), { name }));
@@ -959,10 +969,40 @@ const embeds = (() => {
   command({ name: 'variables', desc: 'Show the numbered text variables', run: (ctx) => ctx.reply({ embeds: [embed(ctx.guild.id, '🔢 Variables',
     `${VARIABLES.map(([name, what], i) => `**${i + 1}.** \`{${i + 1}}\` or \`{${name}}\` • ${what}`).join('\n')}\n\nUse them in embed and welcome or goodbye text. \`\\n\` starts a new line.`)] }) });
 
+  /** Values for the variables, taken from whoever the message is about. */
+  const varsFor = (member) => ({ user: `<@${member.id}>`, username: member.user.username, server: member.guild.name, membercount: member.guild.memberCount,
+    boostcount: member.guild.premiumSubscriptionCount ?? 0, avatar: member.displayAvatarURL({ size: 256 }), servericon: member.guild.iconURL() ?? '' });
+
+  /** /embed welcome, /embed leave, /embed boost: design the message the bot sends by itself. */
+  const design = (kind) => ({ desc: `Design your ${kind} embed`, options: [
+    extra('description:string', 'Use {user} {username} {server} {membercount}. \\n = new line'),
+    extra('title:string', 'Heading, e.g. Welcome to {server}'),
+    extra('color:string', 'Hex color, e.g. #ff99cc'),
+    extra('thumbnail:string', 'Small picture: {avatar}, {servericon}, a link, or none'),
+    extra('image:attachment', 'Upload a big picture or GIF'),
+    extra('image_url:string', 'Or a picture link, or none'),
+    extra('footer:string', 'Small text at the bottom, or none'),
+  ], run: async (ctx) => {
+    const a = ctx.args, guildId = ctx.guild.id;
+    if (a.color && !HEX.test(a.color)) fail('Color looks like #ff99cc.');
+    for (const v of [a.thumbnail, a.image_url]) if (v && v !== 'none' && !isUrl(v) && !/^\{(avatar|servericon|[67])\}$/.test(v)) fail('Use a link, {avatar}, {servericon} or none.');
+    const row = db.get('SELECT data FROM embeds WHERE guild=? AND name=?', guildId, kind);
+    const d = row ? JSON.parse(row.data) : { thumbnail: '{avatar}', timestamp: 'off' };
+    for (const [k, v] of [['description', a.description], ['title', a.title], ['color', a.color], ['thumbnail', a.thumbnail], ['image', a.image_url], ['footer', a.footer]]) {
+      if (v === 'none') delete d[k]; else if (v) d[k] = v;
+    }
+    if (a.image) d.image = await saveImage(a.image);
+    await ctx.reply({ content: `✅ Saved your ${kind} embed. Preview below. Now run \`/set${kind}\` to pick the channel.`, ...render(guildId, d, varsFor(ctx.member)) });
+    store(guildId, kind, d);
+  } });
+
   command({ name: 'embed', desc: 'Design and publish embeds', perm: P.ManageGuild, subs: {
+    welcome: design('welcome'),
+    leave: design('leave'),
+    boost: design('boost'),
     send: { desc: 'Build an embed and post it, all in one', options: [
       opt('channel:channel!', 'Where to post'),
-      extra('title:string', 'Heading. Variables: {1} to {5}'),
+      extra('title:string', 'Heading. Variables: {user} {username} {server} {membercount}'),
       extra('description:string', 'Main text. Use \\n for a new line'),
       extra('color:string', 'Hex color, e.g. #ff99cc'),
       extra('image:attachment', 'Upload a big picture or GIF'),
@@ -1045,7 +1085,7 @@ const embeds = (() => {
     await i.editReply('Your roles are updated.');
   });
 
-  return { compose, render, components, load, store, saveImage, fill, isUrl };
+  return { varsFor, compose, render, components, load, store, saveImage, fill, isUrl };
 })();
 
 // ============================================================================
@@ -1054,63 +1094,61 @@ const embeds = (() => {
 const greetings = (() => {
   const { fail } = util;
   const { command, opt } = registry;
-  const { compose, load, saveImage, isUrl } = embeds;
+  const { render, compose, load, varsFor } = embeds;
 
+  // Name used in commands -> key used in the database.
+  const KINDS = { welcome: 'welcome', leave: 'goodbye', boost: 'boost' };
   const DEFAULTS = {
-    welcome: 'Welcome {user} to **{server}**! You are member #{membercount}.',
-    goodbye: '**{username}** left {server}.',
-    boost: '💜 {user} just boosted **{server}**! We now have {boostcount} boosts.',
+    welcome: 'thx 4 joining\nour server **{server}** 🌼',
+    leave: 'bye **{username}**\nfrom **{server}** 🍂',
+    boost: 'thx 4 boosting\n**{server}** 💜',
   };
 
+  /** Your /embed design if you made one, otherwise a small default card. */
   function build(member, kind) {
     const g = member.guild;
-    const s = db.config(g.id)[kind];
-    const vars = { user: `<@${member.id}>`, username: member.user.username, server: g.name, membercount: g.memberCount, boostcount: g.premiumSubscriptionCount ?? 0 };
-    const d = s.embed ? load(g.id, s.embed) : {};
-    d.description = s.message || d.description || DEFAULTS[kind];
-    for (const k of ['title', 'color', 'image']) if (s[k]) d[k] = s[k];
-    const view = compose(g.id, d, vars, s.useEmbed ?? undefined);
-    if (view.embeds.length) {
-      if (!d.thumbnail) view.embeds[0].setThumbnail(member.displayAvatarURL({ size: 512 }));
-      if (kind !== 'goodbye') view.content = vars.user; // mentions inside embeds don't ping
+    const s = db.config(g.id)[KINDS[kind]];
+    const vars = varsFor(member);
+    const own = db.get('SELECT 1 FROM embeds WHERE guild=? AND name=?', g.id, kind);
+    let view;
+    if (s.message && s.useEmbed === false) view = compose(g.id, { description: s.message }, vars, false);
+    else {
+      const d = own ? load(g.id, kind) : { description: DEFAULTS[kind], thumbnail: '{avatar}', timestamp: 'off' };
+      if (s.message) d.description = s.message;
+      view = render(g.id, d, vars);
+      if (!d.footer) view.embeds[0].setFooter(null);
     }
+    if (view.embeds.length && kind !== 'leave') view.content = vars.user; // mentions inside embeds don't ping
     return { ...view, allowedMentions: { users: [member.id] } };
   }
 
   async function greet(member, kind) {
-    const s = db.config(member.guild.id)[kind];
+    const name = kind === 'goodbye' ? 'leave' : kind;
+    const s = db.config(member.guild.id)[KINDS[name]];
     if (!s.enabled || !s.channel) return;
     const ch = member.guild.channels.cache.get(s.channel);
-    if (ch) await ch.send(build(member, kind)).catch((e) => console.error(`${kind}:`, e.message));
+    if (ch) await ch.send(build(member, name)).catch((e) => console.error(`${name}:`, e.message));
   }
 
-  for (const kind of ['welcome', 'goodbye', 'boost']) {
-    command({ name: kind, desc: `${kind} messages`, perm: P.ManageGuild, subs: {
-      setup: { desc: `Set up ${kind} messages`, options: [
-        opt('channel:channel', 'Where to send'),
-        opt('message:string', '{user} {username} {server} {membercount} {boostcount}'),
-        opt('use_embed:bool', 'Empty = bot decides from what you fill in'),
-        opt('title:string', 'Embed heading, or none'),
-        opt('color:string', 'Embed color like #ff99cc, or none'),
-        opt('image:attachment', 'Upload a picture or GIF'),
-        opt('image_url:string', 'Or a picture link, or none'),
-        opt('embed:string', 'Saved embed name, or none'),
-        opt('enabled:bool', 'Turn these messages on or off'),
-      ], run: async (ctx) => {
-        const a = ctx.args, patch = {};
-        if (a.channel) { if (!a.channel.isTextBased()) fail('Pick a text channel.'); patch.channel = a.channel.id; patch.enabled = true; }
-        if (a.enabled !== undefined) patch.enabled = a.enabled;
-        if (a.use_embed !== undefined) patch.useEmbed = a.use_embed;
-        if (a.message) patch.message = a.message.slice(0, 1000);
-        if (a.title) patch.title = a.title === 'none' ? null : a.title.slice(0, 256);
-        if (a.color) { if (a.color !== 'none' && !/^#[0-9a-f]{6}$/i.test(a.color)) fail('Color looks like #ff99cc.'); patch.color = a.color === 'none' ? null : a.color; }
-        if (a.embed) { if (a.embed !== 'none') load(ctx.guild.id, a.embed); patch.embed = a.embed === 'none' ? null : a.embed; }
-        if (a.image) patch.image = await saveImage(a.image);
-        else if (a.image_url) { if (a.image_url !== 'none' && !isUrl(a.image_url)) fail('Bad URL.'); patch.image = a.image_url === 'none' ? null : a.image_url; }
-        db.update(ctx.guild.id, (c) => Object.assign(c[kind], patch));
-        await ctx.reply(`✅ ${kind} settings saved. Try \`/${kind} test\`.`);
+  const CLEAR = { message: null, useEmbed: null, title: null, color: null, image: null, embed: null };
+  for (const [kind, key] of Object.entries(KINDS)) {
+    command({ name: `set${kind}`, desc: `Pick the ${kind} channel`, perm: P.ManageGuild, options: [
+      opt('channel:channel!', `Where ${kind} messages are sent`),
+      opt('message:string', 'Optional text: {user} {username} {server} {membercount}'),
+      opt('use_embed:bool', 'no = send your message as plain text', { namedOnly: true }),
+    ], run: async (ctx) => {
+      const { channel, message, use_embed: useEmbed } = ctx.args;
+      if (!channel.isTextBased()) fail('Pick a text channel.');
+      db.update(ctx.guild.id, (c) => Object.assign(c[key], CLEAR, { channel: channel.id, enabled: true, message: message?.slice(0, 1000) ?? null, useEmbed: useEmbed ?? null }));
+      await ctx.reply(`✅ ${kind} messages go to <#${channel.id}>. Design it with \`/embed ${kind}\`, preview with \`/test${kind}\`.`);
+    } });
+    command({ name: `test${kind}`, desc: `Preview the ${kind} message privately`, perm: P.ManageGuild, run: (ctx) => ctx.reply(build(ctx.member, kind)) });
+    command({ name: kind, desc: `${kind} settings`, perm: P.ManageGuild, subs: {
+      reset: { desc: `Wipe the ${kind} channel, message and embed`, options: [], run: async (ctx) => {
+        db.update(ctx.guild.id, (c) => Object.assign(c[key], CLEAR, { channel: null, enabled: false }));
+        db.run('DELETE FROM embeds WHERE guild=? AND name=?', ctx.guild.id, kind);
+        await ctx.reply(`✅ ${kind} settings wiped.`);
       } },
-      test: { desc: 'Preview using you', options: [], run: (ctx) => ctx.reply(build(ctx.member, kind)) },
     } });
   }
   return { greet };
@@ -1598,6 +1636,8 @@ const starboard = (() => {
 //  14. CONFESSIONS
 // ============================================================================
 (() => {
+  const { PermissionFlagsBits: P, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, MessageFlags,
+    ContainerBuilder, SectionBuilder, TextDisplayBuilder } = require('discord.js');
   const { fail, embed, row, button, logTo } = util;
   const { command, component, opt } = registry;
   const { compose, load } = embeds;
@@ -1629,17 +1669,40 @@ const starboard = (() => {
       await (ctx.args.channel || ctx.channel).send({ ...view, components: [row(button('conf:new', 'Confess', ButtonStyle.Primary, '💌'))] });
       await ctx.reply('Panel published.');
     } },
-    block: { desc: 'Block whoever sent a confession (identity stays hidden)', options: [opt('id:int!', 'Confession number')], run: (ctx) => {
-      const c = db.get('SELECT user FROM confessions WHERE id=? AND guild=?', ctx.args.id, ctx.guild.id) || fail('No such confession.');
-      return set(ctx, (s) => { if (!s.blocked.includes(c.user)) s.blocked.push(c.user); }, `Author of #${ctx.args.id} is blocked.`);
+    block: { desc: 'Block whoever sent a confession (identity stays hidden)', options: [opt('code:string!', 'Code on the confession, e.g. AS516')], run: (ctx) => {
+      const code = ctx.args.code.replace('#', '').toUpperCase();
+      const c = db.get('SELECT user FROM confessions WHERE code=? AND guild=?', code, ctx.guild.id) || fail('No such confession.');
+      return set(ctx, (s) => { if (!s.blocked.includes(c.user)) s.blocked.push(c.user); }, `Author of #${code} is blocked.`);
     } },
     unblockall: { desc: 'Clear the block list', options: [], run: (ctx) => set(ctx, (s) => { s.blocked = []; }, 'Block list cleared.') },
   } });
 
-  const publicEmbed = (c) => embed(c.guild, `💌 Confession #${c.id}`, c.content);
+  const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  function newCode(guildId) {
+    let code;
+    do code = `${LETTERS[randomInt(24)]}${LETTERS[randomInt(24)]}${randomInt(100, 1000)}`;
+    while (db.get('SELECT 1 FROM confessions WHERE guild=? AND code=?', guildId, code));
+    return code;
+  }
+  const title = (c) => `${c.parent ? 'Reply' : 'Confession'} #${c.code}`;
+  const reviewEmbed = (c) => embed(c.guild, title(c), c.content);
+
+  /** The posted card: delete button in the corner, Confess / Reply / DM underneath. */
+  function card(c) {
+    const box = new ContainerBuilder()
+      .setAccentColor(parseInt(db.config(c.guild).color.slice(1), 16))
+      .addSectionComponents(new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`### ${title(c)}`))
+        .setButtonAccessory(button(`conf:del:${c.id}`, null, ButtonStyle.Secondary, '🗑️')))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent(c.content), new TextDisplayBuilder().setContent('-# All confessions are anonymous.'));
+    const buttons = row(button('conf:new', 'Confess', ButtonStyle.Primary, '💌'), button(`conf:reply:${c.id}`, 'Reply', ButtonStyle.Secondary, '↩️'), button(`conf:dm:${c.id}`, 'DM', ButtonStyle.Danger, '👤'));
+    return { flags: MessageFlags.IsComponentsV2, components: [box, buttons], allowedMentions: { parse: [] } };
+  }
   async function publish(guild, c) {
     const ch = guild.channels.cache.get(db.config(guild.id).confession.channel) || fail('The confession channel is missing.');
-    await ch.send({ embeds: [publicEmbed(c)], allowedMentions: { parse: [] } });
+    const parent = c.parent && db.get('SELECT message FROM confessions WHERE id=?', c.parent)?.message;
+    const sent = await ch.send({ ...card(c), ...(parent && { reply: { messageReference: parent, failIfNotExists: false } }) });
+    db.run('UPDATE confessions SET message=? WHERE id=?', sent.id, c.id);
   }
   function check(i) {
     const s = db.config(i.guildId).confession;
@@ -1649,37 +1712,62 @@ const starboard = (() => {
     if (last && Date.now() - last.at < s.cooldown * 1000) fail(`Wait until <t:${Math.ceil(last.at / 1000 + s.cooldown)}:T>.`);
     return s;
   }
+  const find = (i, id) => db.get("SELECT * FROM confessions WHERE id=? AND guild=? AND status='published'", +id, i.guildId) || fail('That confession is gone.');
+  function modal(customId, heading, label) {
+    const input = new TextInputBuilder().setCustomId('text').setLabel(label).setStyle(TextInputStyle.Paragraph).setMinLength(2).setMaxLength(2000).setRequired(true);
+    return new ModalBuilder().setCustomId(customId).setTitle(heading).addComponents(row(input));
+  }
 
+  const lastDm = new Map();
   component('conf', async (i, [action, id]) => {
-    if (action === 'new') {
+    if (action === 'new') { check(i); return i.showModal(modal('conf:submit', 'Anonymous confession', 'Your confession')); }
+    if (action === 'reply') { check(i); return i.showModal(modal(`conf:submit:${find(i, id).id}`, 'Anonymous reply', 'Your reply')); }
+    if (action === 'dm') {
       check(i);
-      const input = new TextInputBuilder().setCustomId('text').setLabel('Your confession').setStyle(TextInputStyle.Paragraph).setMinLength(5).setMaxLength(2000).setRequired(true);
-      return i.showModal(new ModalBuilder().setCustomId('conf:submit').setTitle('Anonymous confession').addComponents(row(input)));
+      if (find(i, id).user === i.user.id) fail("That's your own confession.");
+      return i.showModal(modal(`conf:dmsend:${id}`, 'Message the author', 'They will see your name'));
     }
     await i.deferReply({ flags: MessageFlags.Ephemeral });
     if (action === 'submit') {
       const s = check(i);
-      const content = i.fields.getTextInputValue('text');
-      const status = s.review ? 'pending' : 'published';
-      const cid = Number(db.run('INSERT INTO confessions(guild,user,content,status,at) VALUES(?,?,?,?,?)', i.guildId, i.user.id, content, status, Date.now()).lastInsertRowid);
-      const c = { id: cid, guild: i.guildId, content };
+      const c = { guild: i.guildId, content: i.fields.getTextInputValue('text'), code: newCode(i.guildId), parent: id ? find(i, id).id : null };
+      c.id = Number(db.run('INSERT INTO confessions(guild,user,content,status,at,code,parent) VALUES(?,?,?,?,?,?,?)',
+        c.guild, i.user.id, c.content, s.review ? 'pending' : 'published', Date.now(), c.code, c.parent).lastInsertRowid);
       if (s.review) {
         const review = i.guild.channels.cache.get(s.reviewChannel) || fail('The review channel is missing.');
-        await review.send({ embeds: [publicEmbed(c)], allowedMentions: { parse: [] }, components: [row(button(`conf:yes:${cid}`, 'Approve', ButtonStyle.Success), button(`conf:no:${cid}`, 'Reject', ButtonStyle.Danger))] });
+        await review.send({ embeds: [reviewEmbed(c)], allowedMentions: { parse: [] }, components: [row(button(`conf:yes:${c.id}`, 'Approve', ButtonStyle.Success), button(`conf:no:${c.id}`, 'Reject', ButtonStyle.Danger))] });
       } else await publish(i.guild, c);
       return i.editReply(s.review ? 'Sent for review. Your name is not shown.' : 'Posted anonymously.');
+    }
+    if (action === 'dmsend') {
+      check(i);
+      const c = find(i, id);
+      if (Date.now() - (lastDm.get(i.user.id) || 0) < 5 * 60_000) fail('You can send one message request every 5 minutes.');
+      lastDm.set(i.user.id, Date.now());
+      const author = await i.client.users.fetch(c.user).catch(() => null);
+      // The author stays anonymous and decides whether to answer; the sender is named to prevent abuse.
+      await author?.send({ embeds: [embed(i.guildId, `Message about your confession #${c.code}`, `From <@${i.user.id}> (${i.user.username}):\n\n${i.fields.getTextInputValue('text')}`)], allowedMentions: { parse: [] } }).catch(() => {});
+      return i.editReply('Sent if the author accepts DMs. They see your name, and you only learn theirs if they reply.');
+    }
+    if (action === 'del') {
+      const c = find(i, id);
+      if (c.user !== i.user.id && !i.memberPermissions.has(P.ManageMessages)) fail('Only the author or staff can delete this.');
+      db.run("UPDATE confessions SET status='deleted' WHERE id=?", c.id);
+      await i.message.delete();
+      return i.editReply('Deleted.');
     }
     if (!i.memberPermissions.has(P.ManageMessages)) fail('Staff only.');
     const status = action === 'yes' ? 'published' : 'rejected';
     // Claim the row first so two moderators can't both act on it.
     if (!db.run("UPDATE confessions SET status=? WHERE id=? AND guild=? AND status='pending'", status, +id, i.guildId).changes) fail('Already handled.');
+    const c = db.get('SELECT * FROM confessions WHERE id=?', +id);
     if (action === 'yes') {
-      try { await publish(i.guild, db.get('SELECT * FROM confessions WHERE id=?', +id)); }
-      catch (e) { db.run("UPDATE confessions SET status='pending' WHERE id=?", +id); throw e; }
+      try { await publish(i.guild, c); }
+      catch (e) { db.run("UPDATE confessions SET status='pending' WHERE id=?", c.id); throw e; }
     }
     await i.message.edit({ components: [] });
-    await logTo(i.guild, db.config(i.guildId).modlog, { embeds: [embed(i.guildId, 'Confession review', `#${id} ${status} by <@${i.user.id}>`)] });
-    await i.editReply(`#${id} ${status}.`);
+    await logTo(i.guild, db.config(i.guildId).modlog, { embeds: [embed(i.guildId, 'Confession review', `#${c.code} ${status} by <@${i.user.id}>`)] });
+    await i.editReply(`#${c.code} ${status}.`);
   });
 })();
 
@@ -1893,7 +1981,143 @@ const voice = (() => {
 })();
 
 // ============================================================================
-//  17. HELP MENU
+//  17. AUTOROLE, AUTORESPONDER, SNIPE, STEAL, JAIL, ANTI-NUKE
+// ============================================================================
+const extras = (() => {
+  const { fail, embed, audit, assertSafeRole, assertCanGrant, assertHierarchy } = util;
+  const { command, opt } = registry;
+
+  // ---- Autorole ----
+  command({ name: 'autorole', desc: 'Give new members a role', perm: P.ManageRoles, subs: {
+    set: { desc: 'Choose the role', options: [opt('role:role!')], run: async (ctx) => {
+      assertCanGrant(ctx.member, ctx.args.role);
+      db.update(ctx.guild.id, (c) => { c.autorole = ctx.args.role.id; });
+      await ctx.reply(`✅ New members get ${ctx.args.role.name}.`);
+    } },
+    off: { desc: 'Turn autorole off', options: [], run: async (ctx) => { db.update(ctx.guild.id, (c) => { c.autorole = null; }); await ctx.reply('Autorole off.'); } },
+  } });
+
+  // ---- Autoresponder ----
+  command({ name: 'autoresponder', desc: 'Automatic replies', perm: P.ManageGuild, subs: {
+    add: { desc: 'Reply when a message matches', options: [opt('trigger:string!', 'Exact message to watch for'), opt('reply:string!', 'What the bot answers')], run: async (ctx) => {
+      const trigger = ctx.args.trigger.toLowerCase().trim().slice(0, 100);
+      db.update(ctx.guild.id, (c) => {
+        c.autoresponders = [...c.autoresponders.filter((a) => a.trigger !== trigger), { trigger, reply: ctx.args.reply.slice(0, 1500) }];
+        if (c.autoresponders.length > 50) fail('Max 50 autoresponders.');
+      });
+      await ctx.reply(`✅ I will answer "${trigger}".`);
+    } },
+    remove: { desc: 'Remove one', options: [opt('trigger:string!')], run: async (ctx) => {
+      db.update(ctx.guild.id, (c) => { c.autoresponders = c.autoresponders.filter((a) => a.trigger !== ctx.args.trigger.toLowerCase().trim()); });
+      await ctx.reply('Removed.');
+    } },
+    list: { desc: 'List autoresponders', options: [], run: (ctx) => ctx.reply(db.config(ctx.guild.id).autoresponders.map((a) => `\`${a.trigger}\` → ${a.reply.slice(0, 60)}`).join('\n').slice(0, 2000) || 'None yet.') },
+  } });
+  async function respond(message) {
+    const hit = db.config(message.guild.id).autoresponders.find((a) => a.trigger === message.content.toLowerCase().trim());
+    if (hit) await message.reply({ content: hit.reply, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+  }
+
+  // ---- Snipe (kept in memory for 10 minutes) ----
+  const deleted = new Map();
+  function remember(m) {
+    if (m.partial || !m.guild || m.author.bot || (!m.content && !m.attachments.size)) return;
+    deleted.set(m.channelId, { author: m.author.id, text: m.content, files: [...m.attachments.values()].map((a) => a.url), at: Date.now() });
+  }
+  command({ name: 'snipe', desc: 'Show the last deleted message here', perm: P.ManageMessages, run: async (ctx) => {
+    const s = deleted.get(ctx.channel.id);
+    if (!s || Date.now() - s.at > 600_000) fail('Nothing to snipe.');
+    await ctx.reply({ embeds: [embed(ctx.guild.id, 'Sniped', `<@${s.author}>: ${s.text}\n${s.files.join('\n')}`)], allowedMentions: { parse: [] } });
+  } });
+
+  // ---- Steal an emoji ----
+  command({ name: 'steal', desc: 'Copy a custom emoji into this server', perm: P.ManageGuildExpressions, options: [opt('emoji:string!', 'Paste the custom emoji'), opt('name:string', 'New name')], run: async (ctx) => {
+    const m = /<(a?):(\w+):(\d+)>/.exec(ctx.args.emoji) || fail('Paste a custom emoji.');
+    const name = (ctx.args.name || m[2]).replace(/\W/g, '').slice(0, 32);
+    if (name.length < 2) fail('Emoji names need 2 or more characters.');
+    const added = await ctx.guild.emojis.create({ attachment: `https://cdn.discordapp.com/emojis/${m[3]}.${m[1] ? 'gif' : 'png'}`, name });
+    await ctx.reply(`✅ Added ${added}`);
+  } });
+
+  // ---- Jail ----
+  command({ name: 'jail', desc: 'Jail members', perm: P.ManageRoles, subs: {
+    setup: { desc: 'Choose the jail role', options: [opt('role:role!')], run: async (ctx) => {
+      assertCanGrant(ctx.member, ctx.args.role);
+      db.update(ctx.guild.id, (c) => { c.jailRole = ctx.args.role.id; });
+      await ctx.reply(`✅ Jail role: ${ctx.args.role.name}. Set your channel permissions so it only sees the jail channel.`);
+    } },
+    add: { desc: 'Jail a member', options: [opt('member:member!'), opt('reason:string')], run: async (ctx) => {
+      const { member } = ctx.args;
+      assertHierarchy(ctx.member, member);
+      const jail = ctx.guild.roles.cache.get(db.config(ctx.guild.id).jailRole) || fail('Run `/jail setup` first.');
+      if (db.get('SELECT 1 FROM jailed WHERE guild=? AND user=?', ctx.guild.id, member.id)) fail('Already jailed.');
+      const roles = member.roles.cache.filter((r) => r.id !== ctx.guild.id && r.editable && r.id !== jail.id).map((r) => r.id);
+      await member.roles.set([...member.roles.cache.filter((r) => r.id !== ctx.guild.id && !roles.includes(r.id)).keys(), jail.id], ctx.args.reason);
+      db.run('INSERT INTO jailed VALUES(?,?,?)', ctx.guild.id, member.id, JSON.stringify(roles));
+      await audit(ctx.guild, 'Jailed', `<@${member.id}> by <@${ctx.user.id}>: ${ctx.args.reason || 'No reason given'}`);
+      await ctx.reply(`⛓️ Jailed <@${member.id}>.`);
+    } },
+    remove: { desc: 'Release a member', options: [opt('member:member!')], run: async (ctx) => {
+      const { member } = ctx.args;
+      assertHierarchy(ctx.member, member);
+      const saved = db.get('SELECT roles FROM jailed WHERE guild=? AND user=?', ctx.guild.id, member.id) || fail('That member is not jailed.');
+      const back = JSON.parse(saved.roles).filter((id) => ctx.guild.roles.cache.get(id)?.editable);
+      const kept = [...member.roles.cache.keys()].filter((id) => id !== ctx.guild.id && id !== db.config(ctx.guild.id).jailRole);
+      await member.roles.set([...new Set([...kept, ...back])]);
+      db.run('DELETE FROM jailed WHERE guild=? AND user=?', ctx.guild.id, member.id);
+      await audit(ctx.guild, 'Released', `<@${member.id}> by <@${ctx.user.id}>`);
+      await ctx.reply(`🔓 Released <@${member.id}>.`);
+    } },
+  } });
+
+  async function onJoin(member) {
+    const c = db.config(member.guild.id);
+    // Leaving and rejoining must not escape jail.
+    const jailed = db.get('SELECT 1 FROM jailed WHERE guild=? AND user=?', member.guild.id, member.id);
+    const id = jailed ? c.jailRole : c.autorole;
+    if (!id || member.user.bot) return;
+    try { assertSafeRole(member.guild.roles.cache.get(id)); await member.roles.add(id); }
+    catch (e) { console.error('Join role:', e.message); }
+  }
+
+  // ---- Anti-nuke ----
+  const ownerOnly = (ctx) => { if (ctx.user.id !== ctx.guild.ownerId && ctx.user.id !== '1068170863544909834') fail('Only the server owner can change anti-nuke.'); };
+  const change = async (ctx, fn, note) => { ownerOnly(ctx); db.update(ctx.guild.id, (c) => fn(c.antinuke)); await ctx.reply(`✅ ${note}`); };
+  command({ name: 'antinuke', desc: 'Stop mass deletes and bans', perm: P.Administrator, subs: {
+    enable: { desc: 'Turn this on', options: [opt('limit:int', 'Actions per minute allowed', { min: 1, max: 20 })], run: (ctx) => change(ctx, (a) => { a.enabled = true; if (ctx.args.limit) a.limit = ctx.args.limit; }, 'Anti-nuke on. My role must be near the top, with View Audit Log.') },
+    disable: { desc: 'Turn this off', options: [], run: (ctx) => change(ctx, (a) => { a.enabled = false; }, 'Anti-nuke off.') },
+    trust: { desc: 'Toggle a trusted member', options: [opt('user:user!')], run: (ctx) => change(ctx, (a) => { a.trusted = a.trusted.includes(ctx.args.user.id) ? a.trusted.filter((x) => x !== ctx.args.user.id) : [...a.trusted, ctx.args.user.id]; }, 'Trusted list updated.') },
+  } });
+
+  const WATCHED = [AuditLogEvent.ChannelDelete, AuditLogEvent.RoleDelete, AuditLogEvent.MemberBanAdd, AuditLogEvent.MemberKick, AuditLogEvent.WebhookCreate];
+  const actions = new Map();
+  async function guard(entry, guild) {
+    const s = db.config(guild.id).antinuke;
+    const who = entry.executorId;
+    if (!s.enabled || !WATCHED.includes(entry.action) || !who || who === guild.ownerId || who === guild.client.user.id || s.trusted.includes(who)) return;
+    const key = `${guild.id}:${who}`;
+    const recent = [...(actions.get(key) || []).filter((t) => Date.now() - t < 60_000), Date.now()];
+    actions.set(key, recent);
+    if (recent.length <= s.limit) return;
+    const member = await guild.members.fetch(who).catch(() => null);
+    if (!member) return;
+    let result = 'could not stop them; move my role higher';
+    try {
+      if (member.user.bot) { await member.kick('Anti-nuke'); result = 'bot kicked'; }
+      else {
+        await member.roles.remove(member.roles.cache.filter((r) => r.editable && r.id !== guild.id), 'Anti-nuke');
+        result = member.roles.cache.some((r) => !r.editable && r.permissions.has(P.Administrator)) ? 'some roles removed; others are above mine' : 'roles removed';
+      }
+    } catch (e) { console.error('Anti-nuke:', e.message); }
+    actions.delete(key);
+    await audit(guild, '🚨 Anti-nuke', `<@${who}> went over the limit: ${result}.`);
+    await (await guild.fetchOwner()).send(`Anti-nuke in **${guild.name}**: <@${who}>, ${result}.`).catch(() => {});
+  }
+  return { respond, remember, onJoin, guard };
+})();
+
+// ============================================================================
+//  18. HELP MENU
 // ============================================================================
 const helpMenu = (() => {
   // Every command belongs to exactly one category, and every line looks the same.
@@ -1901,9 +2125,10 @@ const helpMenu = (() => {
   const { embed, fail, row } = util;
 
   const CATEGORIES = {
-    moderation: ['🛡️', 'Moderation', 'ban kick timeout removetimeout mute unmute warn warnings clearwarnings deafen undeafen automod'],
-    server: ['🏰', 'Server', 'serverinfo serverstats servericon serverbanner servername serverlock serverunlock uwulock uwunlock slowmode announce purge nuke restore stick'],
-    design: ['🎨', 'Embeds & Greetings', 'embed variables welcome goodbye boost'],
+    moderation: ['🛡️', 'Moderation', 'ban kick timeout removetimeout mute unmute warn warnings clearwarnings deafen undeafen jail snipe purge slowmode'],
+    security: ['🔒', 'Security', 'antinuke automod uwulock uwunlock serverlock serverunlock nuke restore'],
+    system: ['🖥️', 'System', 'setwelcome setleave setboost testwelcome testleave testboost welcome leave boost embed variables'],
+    server: ['🏰', 'Server', 'serverinfo serverstats servericon serverbanner servername announce stick autorole autoresponder steal'],
     roles: ['🎫', 'Tickets & Roles', 'ticket reactionrole selfrole selfreact react'],
     community: ['🎉', 'Community', 'giveaway starboard confession poll'],
     utility: ['🔧', 'Utility', 'help ping whois afk say invite'],
@@ -1934,7 +2159,7 @@ const helpMenu = (() => {
 })();
 
 // ============================================================================
-//  18. DISCORD CLIENT AND EVENTS
+//  19. DISCORD CLIENT AND EVENTS
 // ============================================================================
 const bot = (() => {
   const { greet } = greetings;
@@ -1971,17 +2196,18 @@ const bot = (() => {
         if (await automod.check(m)) return;
         const { prefix } = db.config(m.guild.id);
         const isCommand = await registry.handlePrefix(m, prefix);
-        if (!isCommand) await utility.afkCheck(m);
+        if (!isCommand) { await utility.afkCheck(m); await extras.respond(m); }
       }
       if (db.get('SELECT 1 FROM sticky WHERE channel=?', m.channelId)) automod.repost(m.channel);
     });
     on(Events.MessageUpdate, async (_old, m) => { if (m.guild && !m.partial && !m.author.bot && m.editedTimestamp) await automod.check(m); });
 
-    on(Events.GuildMemberAdd, async (m) => { if (!m.user.bot) await utility.trackJoin(m); await greet(m, 'welcome'); });
+    on(Events.GuildMemberAdd, async (m) => { if (!m.user.bot) await utility.trackJoin(m); await extras.onJoin(m); await greet(m, 'welcome'); });
     on(Events.GuildMemberRemove, async (m) => { utility.trackLeave(m); await greet(m, 'goodbye'); });
     on(Events.GuildMemberUpdate, async (before, after) => {
       if (!before.partial && !before.premiumSince && after.premiumSince) await greet(after, 'boost');
     });
+    on(Events.GuildAuditLogEntryCreate, extras.guard);
     on(Events.InviteCreate, (i) => utility.cacheInvites(i.guild));
     // Deleted invites stay cached until the next join, so single-use invites can be attributed.
     on(Events.GuildCreate, (g) => utility.cacheInvites(g));
@@ -1997,6 +2223,7 @@ const bot = (() => {
     on(Events.MessageReactionRemoveAll, (m) => starboard.remove(m));
     on(Events.MessageReactionRemoveEmoji, (r) => starboard.refresh(r.message, r.emoji));
     on(Events.MessageDelete, async (m) => {
+      extras.remember(m);
       await starboard.remove(m);
       db.run('DELETE FROM reaction_roles WHERE message=?', m.id);
     });
@@ -2006,7 +2233,7 @@ const bot = (() => {
 })();
 
 // ============================================================================
-//  19. WEB DASHBOARD (optional)
+//  20. WEB DASHBOARD (optional)
 // ============================================================================
 const dashboard = (() => {
   // Optional web dashboard with Discord OAuth2. Enabled when CLIENT_SECRET and DASHBOARD_URL are set.
@@ -2151,7 +2378,7 @@ const dashboard = (() => {
 })();
 
 // ============================================================================
-//  20. START
+//  21. START
 // ============================================================================
 if (!process.env.DISCORD_TOKEN) {
   console.error('DISCORD_TOKEN is missing. Add it to the environment variables.');

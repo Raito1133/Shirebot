@@ -1666,11 +1666,11 @@ const starboard = (() => {
     enable: { desc: 'Turn this on', options: [], run: (ctx) => set(ctx, (c) => { c.enabled = true; }, 'Confessions on.') },
     disable: { desc: 'Turn this off', options: [], run: (ctx) => set(ctx, (c) => { c.enabled = false; }, 'Confessions off.') },
     panel: { desc: 'Publish the panel', options: [opt('channel:channel'), opt('embed:string'), ...['title:string', 'description:string', 'color:string', 'use_embed:bool'].map((o) => opt(o, o.split(':')[0].replace('_', ' '), { namedOnly: true }))], run: async (ctx) => {
-      const d = ctx.args.embed ? load(ctx.guild.id, ctx.args.embed) : { title: '🤫 Secrets', description: 'Press the button to share a secret anonymously.' };
+      const d = ctx.args.embed ? load(ctx.guild.id, ctx.args.embed) : { title: 'Secrets', description: 'Press the button to share a secret anonymously.' };
           for (const k of ['title', 'description', 'color']) if (ctx.args[k]) d[k] = ctx.args[k];
           if (d.color && !/^#[0-9a-f]{6}$/i.test(d.color)) fail('Color looks like #ff99cc.');
           const view = compose(ctx.guild.id, d, {}, ctx.args.use_embed, true);
-      await (ctx.args.channel || ctx.channel).send({ ...view, components: [row(button('conf:new', 'Secret', ButtonStyle.Primary, '🤫'))] });
+      await (ctx.args.channel || ctx.channel).send({ ...view, components: [row(button('conf:new', 'Secret', ButtonStyle.Primary))] });
       await ctx.reply('Panel published.');
     } },
     block: { desc: 'Block whoever sent a confession (identity stays hidden)', options: [opt('number:int!', 'The number on the Secret, e.g. 12', { min: 1 })], run: (ctx) => {
@@ -1693,18 +1693,18 @@ const starboard = (() => {
     return { embeds: [e], files: file ? [file] : [] };
   }
 
-  /** The posted card: delete button in the corner, Secret / Reply / DM underneath. */
+  /** The posted card: delete button in the corner, Secret / Reply underneath. */
   function card(c) {
     const box = new ContainerBuilder()
       .setAccentColor(0xff7f6e)
       .addSectionComponents(new SectionBuilder()
         .addTextDisplayComponents(new TextDisplayBuilder().setContent(`### ${title(c)}`))
-        .setButtonAccessory(button(`conf:del:${c.id}`, null, ButtonStyle.Secondary, '🗑️')))
+        .setButtonAccessory(button(`conf:del:${c.id}`, 'Delete', ButtonStyle.Secondary)))
       .addTextDisplayComponents(new TextDisplayBuilder().setContent(c.content));
     const file = imageFile(c);
     if (file) box.addMediaGalleryComponents(new MediaGalleryBuilder().addItems({ media: { url: `attachment://${file.name}` } }));
     box.addTextDisplayComponents(new TextDisplayBuilder().setContent('-# All secrets are anonymous.'));
-    const buttons = row(button('conf:new', 'Secret', ButtonStyle.Primary, '🤫'), button(`conf:reply:${c.id}`, 'Reply', ButtonStyle.Secondary, '↩️'), button(`conf:dm:${c.id}`, 'DM', ButtonStyle.Danger, '👤'));
+    const buttons = row(button('conf:new', 'Secret', ButtonStyle.Primary), button(`conf:reply:${c.id}`, 'Reply', ButtonStyle.Secondary));
     return { flags: MessageFlags.IsComponentsV2, components: [box, buttons], files: file ? [file] : [], allowedMentions: { parse: [] } };
   }
   async function publish(guild, c) {
@@ -1722,7 +1722,7 @@ const starboard = (() => {
     return s;
   }
   const find = (i, id) => db.get("SELECT * FROM confessions WHERE id=? AND guild=? AND status='published'", +id, i.guildId) || fail('That confession is gone.');
-  const textInput = (long = true) => new TextInputBuilder().setCustomId('text').setStyle(TextInputStyle.Paragraph).setMaxLength(2000).setRequired(long);
+  const textInput = () => new TextInputBuilder().setCustomId('text').setStyle(TextInputStyle.Paragraph).setMaxLength(2000).setRequired(true);
   /** The Secret and Reply form: a text box and an optional picture. */
   function secretForm(customId, heading, placeholder) {
     return new ModalBuilder().setCustomId(customId).setTitle(heading).addLabelComponents(
@@ -1731,37 +1731,15 @@ const starboard = (() => {
         .setFileUploadComponent(new FileUploadBuilder().setCustomId('image').setRequired(false).setMaxValues(1)));
   }
 
-  const lastDm = new Map();
-  async function sendDmRequest(i, c, note) {
-    if (Date.now() - (lastDm.get(i.user.id) || 0) < 5 * 60_000) fail('You can send one DM request every 5 minutes.');
-    lastDm.set(i.user.id, Date.now());
-    const author = await i.client.users.fetch(c.user).catch(() => null);
-    // The author stays anonymous and decides whether to answer; the sender is named to prevent abuse.
-    await author?.send({ embeds: [embed(i.guildId, `DM request • ${title(c)}`, `<@${i.user.id}> (${i.user.username}) wants to DM you.${note ? `\n\n> ${note.replaceAll('\n', '\n> ')}` : ''}\n\nMessage them only if you want to. They don't know who you are unless you do.`)], allowedMentions: { parse: [] } }).catch(() => {});
-  }
-  const done = (i, content) => i.editReply({ content, components: [] });
+  // Anyone can use /secret. Nothing in the channel shows who ran it.
+  command({ name: 'secret', desc: 'Share a secret anonymously', modal: true, run: async (ctx) => {
+    check(ctx.interaction);
+    await ctx.interaction.showModal(secretForm('conf:submit', 'Share a Secret', 'Write your secret here...'));
+  } });
 
   component('conf', async (i, [action, id]) => {
     if (action === 'new') { check(i); return i.showModal(secretForm('conf:submit', 'Share a Secret', 'Write your secret here...')); }
     if (action === 'reply') { check(i); return i.showModal(secretForm(`conf:submit:${find(i, id).id}`, 'Reply to Secret', 'Write your reply here...')); }
-    if (action === 'dm') {
-      check(i);
-      if (find(i, id).user === i.user.id) fail("That's your own secret.");
-      return i.reply({ flags: MessageFlags.Ephemeral,
-        content: 'Are you sure you want to send a DM request to the author of this secret?\n-# The author will be notified of your request with your username.',
-        components: [row(button(`conf:dmok:${id}`, 'Confirm', ButtonStyle.Success, '✅'), button(`conf:dmcustom:${id}`, 'Customize', ButtonStyle.Primary, '💬'), button('conf:dmno', 'Cancel', ButtonStyle.Secondary, '✖️'))] });
-    }
-    if (action === 'dmno') return i.update({ content: 'Cancelled.', components: [] });
-    if (action === 'dmcustom') {
-      return i.showModal(new ModalBuilder().setCustomId(`conf:dmsend:${id}`).setTitle('Customize DM request').addLabelComponents(
-        new LabelBuilder().setLabel('Your message').setDescription('The author will see your username.').setTextInputComponent(textInput(true))));
-    }
-    if (action === 'dmok' || action === 'dmsend') {
-      if (action === 'dmok') await i.deferUpdate(); else await i.deferReply({ flags: MessageFlags.Ephemeral });
-      check(i);
-      await sendDmRequest(i, find(i, id), action === 'dmsend' ? i.fields.getTextInputValue('text') : null);
-      return done(i, 'DM request sent. You will only know who they are if they message you.');
-    }
     await i.deferReply({ flags: MessageFlags.Ephemeral });
     if (action === 'submit') {
       const s = check(i);
@@ -2157,7 +2135,7 @@ const helpMenu = (() => {
     system: ['🖥️', 'System', 'setwelcome setleave setboost testwelcome testleave testboost welcome leave boost embed variables'],
     server: ['🏰', 'Server', 'serverinfo serverstats servericon serverbanner servername announce stick autorole autoresponder steal'],
     roles: ['🎫', 'Tickets & Roles', 'ticket reactionrole selfrole selfreact react'],
-    community: ['🎉', 'Community', 'giveaway starboard confession poll'],
+    community: ['🎉', 'Community', 'secret confession giveaway starboard poll'],
     utility: ['🔧', 'Utility', 'help ping whois afk say invite'],
     settings: ['⚙️', 'Settings & Voice', 'prefix config status voice'],
   };

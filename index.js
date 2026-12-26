@@ -75,7 +75,7 @@ const db = (() => {
   CREATE TABLE IF NOT EXISTS giveaways(id INTEGER PRIMARY KEY, guild TEXT, channel TEXT, message TEXT, data TEXT, ends INTEGER, ended INTEGER DEFAULT 0);
   CREATE TABLE IF NOT EXISTS entries(giveaway INTEGER, user TEXT, PRIMARY KEY(giveaway, user));
   CREATE TABLE IF NOT EXISTS starboard(message TEXT PRIMARY KEY, guild TEXT, star_message TEXT);
-  CREATE TABLE IF NOT EXISTS confessions(id INTEGER PRIMARY KEY, guild TEXT, user TEXT, content TEXT, status TEXT, at INTEGER, code TEXT, message TEXT, parent INTEGER);
+  CREATE TABLE IF NOT EXISTS confessions(id INTEGER PRIMARY KEY, guild TEXT, user TEXT, content TEXT, status TEXT, at INTEGER, code TEXT, message TEXT, parent INTEGER, number INTEGER, image TEXT);
   CREATE TABLE IF NOT EXISTS jailed(guild TEXT, user TEXT, roles TEXT, PRIMARY KEY(guild, user));
   CREATE TABLE IF NOT EXISTS invite_joins(guild TEXT, member TEXT, inviter TEXT, code TEXT, fake INTEGER, gone INTEGER DEFAULT 0, at INTEGER, PRIMARY KEY(guild, member));
   CREATE TABLE IF NOT EXISTS afk(guild TEXT, user TEXT, reason TEXT, at INTEGER, PRIMARY KEY(guild, user));
@@ -84,7 +84,7 @@ const db = (() => {
   `);
 
   // Add newer columns to databases made by an earlier version.
-  for (const column of ['code TEXT', 'message TEXT', 'parent INTEGER']) {
+  for (const column of ['code TEXT', 'message TEXT', 'parent INTEGER', 'number INTEGER', 'image TEXT']) {
     try { db.exec(`ALTER TABLE confessions ADD COLUMN ${column}`); } catch { /* already there */ }
   }
 
@@ -1085,7 +1085,10 @@ const embeds = (() => {
     await i.editReply('Your roles are updated.');
   });
 
-  return { varsFor, compose, render, components, load, store, saveImage, fill, isUrl };
+  /** Full path of an uploaded image saved earlier, or null if it is gone. */
+  const assetPath = (v) => { const file = path.join(ASSETS, path.basename(v.slice(6))); return fs.existsSync(file) ? file : null; };
+
+  return { assetPath, varsFor, compose, render, components, load, store, saveImage, fill, isUrl };
 })();
 
 // ============================================================================
@@ -1637,10 +1640,11 @@ const starboard = (() => {
 // ============================================================================
 (() => {
   const { PermissionFlagsBits: P, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, MessageFlags,
-    ContainerBuilder, SectionBuilder, TextDisplayBuilder } = require('discord.js');
+    ContainerBuilder, SectionBuilder, TextDisplayBuilder,
+    LabelBuilder, FileUploadBuilder, MediaGalleryBuilder, AttachmentBuilder } = require('discord.js');
   const { fail, embed, row, button, logTo } = util;
   const { command, component, opt } = registry;
-  const { compose, load } = embeds;
+  const { compose, load, saveImage, assetPath } = embeds;
 
   const set = (ctx, fn, note) => { db.update(ctx.guild.id, ({ confession }) => fn(confession)); return ctx.reply(`✅ ${note}`); };
   const text = (ch) => (ch.isTextBased() ? ch.id : fail('Pick a text channel.'));
@@ -1662,41 +1666,46 @@ const starboard = (() => {
     enable: { desc: 'Turn this on', options: [], run: (ctx) => set(ctx, (c) => { c.enabled = true; }, 'Confessions on.') },
     disable: { desc: 'Turn this off', options: [], run: (ctx) => set(ctx, (c) => { c.enabled = false; }, 'Confessions off.') },
     panel: { desc: 'Publish the panel', options: [opt('channel:channel'), opt('embed:string'), ...['title:string', 'description:string', 'color:string', 'use_embed:bool'].map((o) => opt(o, o.split(':')[0].replace('_', ' '), { namedOnly: true }))], run: async (ctx) => {
-      const d = ctx.args.embed ? load(ctx.guild.id, ctx.args.embed) : { title: '💌 Confessions', description: 'Press the button to send an anonymous confession.' };
+      const d = ctx.args.embed ? load(ctx.guild.id, ctx.args.embed) : { title: '🤫 Secrets', description: 'Press the button to share a secret anonymously.' };
           for (const k of ['title', 'description', 'color']) if (ctx.args[k]) d[k] = ctx.args[k];
           if (d.color && !/^#[0-9a-f]{6}$/i.test(d.color)) fail('Color looks like #ff99cc.');
           const view = compose(ctx.guild.id, d, {}, ctx.args.use_embed, true);
-      await (ctx.args.channel || ctx.channel).send({ ...view, components: [row(button('conf:new', 'Confess', ButtonStyle.Primary, '💌'))] });
+      await (ctx.args.channel || ctx.channel).send({ ...view, components: [row(button('conf:new', 'Secret', ButtonStyle.Primary, '🤫'))] });
       await ctx.reply('Panel published.');
     } },
-    block: { desc: 'Block whoever sent a confession (identity stays hidden)', options: [opt('code:string!', 'Code on the confession, e.g. AS516')], run: (ctx) => {
-      const code = ctx.args.code.replace('#', '').toUpperCase();
-      const c = db.get('SELECT user FROM confessions WHERE code=? AND guild=?', code, ctx.guild.id) || fail('No such confession.');
-      return set(ctx, (s) => { if (!s.blocked.includes(c.user)) s.blocked.push(c.user); }, `Author of #${code} is blocked.`);
+    block: { desc: 'Block whoever sent a confession (identity stays hidden)', options: [opt('number:int!', 'The number on the Secret, e.g. 12', { min: 1 })], run: (ctx) => {
+      const c = db.get('SELECT user FROM confessions WHERE number=? AND guild=?', ctx.args.number, ctx.guild.id) || fail('No such Secret.');
+      return set(ctx, (s) => { if (!s.blocked.includes(c.user)) s.blocked.push(c.user); }, `The author of Secret #${ctx.args.number} is blocked.`);
     } },
     unblockall: { desc: 'Clear the block list', options: [], run: (ctx) => set(ctx, (s) => { s.blocked = []; }, 'Block list cleared.') },
   } });
 
-  const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-  function newCode(guildId) {
-    let code;
-    do code = `${LETTERS[randomInt(24)]}${LETTERS[randomInt(24)]}${randomInt(100, 1000)}`;
-    while (db.get('SELECT 1 FROM confessions WHERE guild=? AND code=?', guildId, code));
-    return code;
+  const nextNumber = (guildId) => (db.get('SELECT MAX(number) n FROM confessions WHERE guild=?', guildId).n || 0) + 1;
+  const title = (c) => `Secret #${c.number ?? c.id}`;
+  function imageFile(c) {
+    const file = c.image && assetPath(c.image);
+    return file ? new AttachmentBuilder(file, { name: `secret${file.slice(file.lastIndexOf('.'))}` }) : null;
   }
-  const title = (c) => `${c.parent ? 'Reply' : 'Confession'} #${c.code}`;
-  const reviewEmbed = (c) => embed(c.guild, title(c), c.content);
+  function reviewPayload(c) {
+    const e = embed(c.guild, title(c), c.content);
+    const file = imageFile(c);
+    if (file) e.setImage(`attachment://${file.name}`);
+    return { embeds: [e], files: file ? [file] : [] };
+  }
 
-  /** The posted card: delete button in the corner, Confess / Reply / DM underneath. */
+  /** The posted card: delete button in the corner, Secret / Reply / DM underneath. */
   function card(c) {
     const box = new ContainerBuilder()
-      .setAccentColor(parseInt(db.config(c.guild).color.slice(1), 16))
+      .setAccentColor(0xff7f6e)
       .addSectionComponents(new SectionBuilder()
         .addTextDisplayComponents(new TextDisplayBuilder().setContent(`### ${title(c)}`))
         .setButtonAccessory(button(`conf:del:${c.id}`, null, ButtonStyle.Secondary, '🗑️')))
-      .addTextDisplayComponents(new TextDisplayBuilder().setContent(c.content), new TextDisplayBuilder().setContent('-# All confessions are anonymous.'));
-    const buttons = row(button('conf:new', 'Confess', ButtonStyle.Primary, '💌'), button(`conf:reply:${c.id}`, 'Reply', ButtonStyle.Secondary, '↩️'), button(`conf:dm:${c.id}`, 'DM', ButtonStyle.Danger, '👤'));
-    return { flags: MessageFlags.IsComponentsV2, components: [box, buttons], allowedMentions: { parse: [] } };
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent(c.content));
+    const file = imageFile(c);
+    if (file) box.addMediaGalleryComponents(new MediaGalleryBuilder().addItems({ media: { url: `attachment://${file.name}` } }));
+    box.addTextDisplayComponents(new TextDisplayBuilder().setContent('-# All secrets are anonymous.'));
+    const buttons = row(button('conf:new', 'Secret', ButtonStyle.Primary, '🤫'), button(`conf:reply:${c.id}`, 'Reply', ButtonStyle.Secondary, '↩️'), button(`conf:dm:${c.id}`, 'DM', ButtonStyle.Danger, '👤'));
+    return { flags: MessageFlags.IsComponentsV2, components: [box, buttons], files: file ? [file] : [], allowedMentions: { parse: [] } };
   }
   async function publish(guild, c) {
     const ch = guild.channels.cache.get(db.config(guild.id).confession.channel) || fail('The confession channel is missing.');
@@ -1713,41 +1722,59 @@ const starboard = (() => {
     return s;
   }
   const find = (i, id) => db.get("SELECT * FROM confessions WHERE id=? AND guild=? AND status='published'", +id, i.guildId) || fail('That confession is gone.');
-  function modal(customId, heading, label) {
-    const input = new TextInputBuilder().setCustomId('text').setLabel(label).setStyle(TextInputStyle.Paragraph).setMinLength(2).setMaxLength(2000).setRequired(true);
-    return new ModalBuilder().setCustomId(customId).setTitle(heading).addComponents(row(input));
+  const textInput = (long = true) => new TextInputBuilder().setCustomId('text').setStyle(TextInputStyle.Paragraph).setMaxLength(2000).setRequired(long);
+  /** The Secret and Reply form: a text box and an optional picture. */
+  function secretForm(customId, heading, placeholder) {
+    return new ModalBuilder().setCustomId(customId).setTitle(heading).addLabelComponents(
+      new LabelBuilder().setLabel('Secret').setTextInputComponent(textInput().setMinLength(2).setPlaceholder(placeholder)),
+      new LabelBuilder().setLabel('Image').setDescription('Optional. No sensitive or prohibited content.')
+        .setFileUploadComponent(new FileUploadBuilder().setCustomId('image').setRequired(false).setMaxValues(1)));
   }
 
   const lastDm = new Map();
+  async function sendDmRequest(i, c, note) {
+    if (Date.now() - (lastDm.get(i.user.id) || 0) < 5 * 60_000) fail('You can send one DM request every 5 minutes.');
+    lastDm.set(i.user.id, Date.now());
+    const author = await i.client.users.fetch(c.user).catch(() => null);
+    // The author stays anonymous and decides whether to answer; the sender is named to prevent abuse.
+    await author?.send({ embeds: [embed(i.guildId, `DM request • ${title(c)}`, `<@${i.user.id}> (${i.user.username}) wants to DM you.${note ? `\n\n> ${note.replaceAll('\n', '\n> ')}` : ''}\n\nMessage them only if you want to. They don't know who you are unless you do.`)], allowedMentions: { parse: [] } }).catch(() => {});
+  }
+  const done = (i, content) => i.editReply({ content, components: [] });
+
   component('conf', async (i, [action, id]) => {
-    if (action === 'new') { check(i); return i.showModal(modal('conf:submit', 'Anonymous confession', 'Your confession')); }
-    if (action === 'reply') { check(i); return i.showModal(modal(`conf:submit:${find(i, id).id}`, 'Anonymous reply', 'Your reply')); }
+    if (action === 'new') { check(i); return i.showModal(secretForm('conf:submit', 'Share a Secret', 'Write your secret here...')); }
+    if (action === 'reply') { check(i); return i.showModal(secretForm(`conf:submit:${find(i, id).id}`, 'Reply to Secret', 'Write your reply here...')); }
     if (action === 'dm') {
       check(i);
-      if (find(i, id).user === i.user.id) fail("That's your own confession.");
-      return i.showModal(modal(`conf:dmsend:${id}`, 'Message the author', 'They will see your name'));
+      if (find(i, id).user === i.user.id) fail("That's your own secret.");
+      return i.reply({ flags: MessageFlags.Ephemeral,
+        content: 'Are you sure you want to send a DM request to the author of this secret?\n-# The author will be notified of your request with your username.',
+        components: [row(button(`conf:dmok:${id}`, 'Confirm', ButtonStyle.Success, '✅'), button(`conf:dmcustom:${id}`, 'Customize', ButtonStyle.Primary, '💬'), button('conf:dmno', 'Cancel', ButtonStyle.Secondary, '✖️'))] });
+    }
+    if (action === 'dmno') return i.update({ content: 'Cancelled.', components: [] });
+    if (action === 'dmcustom') {
+      return i.showModal(new ModalBuilder().setCustomId(`conf:dmsend:${id}`).setTitle('Customize DM request').addLabelComponents(
+        new LabelBuilder().setLabel('Your message').setDescription('The author will see your username.').setTextInputComponent(textInput(true))));
+    }
+    if (action === 'dmok' || action === 'dmsend') {
+      if (action === 'dmok') await i.deferUpdate(); else await i.deferReply({ flags: MessageFlags.Ephemeral });
+      check(i);
+      await sendDmRequest(i, find(i, id), action === 'dmsend' ? i.fields.getTextInputValue('text') : null);
+      return done(i, 'DM request sent. You will only know who they are if they message you.');
     }
     await i.deferReply({ flags: MessageFlags.Ephemeral });
     if (action === 'submit') {
       const s = check(i);
-      const c = { guild: i.guildId, content: i.fields.getTextInputValue('text'), code: newCode(i.guildId), parent: id ? find(i, id).id : null };
-      c.id = Number(db.run('INSERT INTO confessions(guild,user,content,status,at,code,parent) VALUES(?,?,?,?,?,?,?)',
-        c.guild, i.user.id, c.content, s.review ? 'pending' : 'published', Date.now(), c.code, c.parent).lastInsertRowid);
+      const upload = i.fields.getUploadedFiles('image')?.first();
+      const c = { guild: i.guildId, content: i.fields.getTextInputValue('text'), parent: id ? find(i, id).id : null, image: upload ? await saveImage(upload) : null };
+      c.number = nextNumber(c.guild); // no await between this and the insert, so numbers never repeat
+      c.id = Number(db.run('INSERT INTO confessions(guild,user,content,status,at,number,parent,image) VALUES(?,?,?,?,?,?,?,?)',
+        c.guild, i.user.id, c.content, s.review ? 'pending' : 'published', Date.now(), c.number, c.parent, c.image).lastInsertRowid);
       if (s.review) {
         const review = i.guild.channels.cache.get(s.reviewChannel) || fail('The review channel is missing.');
-        await review.send({ embeds: [reviewEmbed(c)], allowedMentions: { parse: [] }, components: [row(button(`conf:yes:${c.id}`, 'Approve', ButtonStyle.Success), button(`conf:no:${c.id}`, 'Reject', ButtonStyle.Danger))] });
+        await review.send({ ...reviewPayload(c), allowedMentions: { parse: [] }, components: [row(button(`conf:yes:${c.id}`, 'Approve', ButtonStyle.Success), button(`conf:no:${c.id}`, 'Reject', ButtonStyle.Danger))] });
       } else await publish(i.guild, c);
       return i.editReply(s.review ? 'Sent for review. Your name is not shown.' : 'Posted anonymously.');
-    }
-    if (action === 'dmsend') {
-      check(i);
-      const c = find(i, id);
-      if (Date.now() - (lastDm.get(i.user.id) || 0) < 5 * 60_000) fail('You can send one message request every 5 minutes.');
-      lastDm.set(i.user.id, Date.now());
-      const author = await i.client.users.fetch(c.user).catch(() => null);
-      // The author stays anonymous and decides whether to answer; the sender is named to prevent abuse.
-      await author?.send({ embeds: [embed(i.guildId, `Message about your confession #${c.code}`, `From <@${i.user.id}> (${i.user.username}):\n\n${i.fields.getTextInputValue('text')}`)], allowedMentions: { parse: [] } }).catch(() => {});
-      return i.editReply('Sent if the author accepts DMs. They see your name, and you only learn theirs if they reply.');
     }
     if (action === 'del') {
       const c = find(i, id);
@@ -1766,8 +1793,8 @@ const starboard = (() => {
       catch (e) { db.run("UPDATE confessions SET status='pending' WHERE id=?", c.id); throw e; }
     }
     await i.message.edit({ components: [] });
-    await logTo(i.guild, db.config(i.guildId).modlog, { embeds: [embed(i.guildId, 'Confession review', `#${c.code} ${status} by <@${i.user.id}>`)] });
-    await i.editReply(`#${c.code} ${status}.`);
+    await logTo(i.guild, db.config(i.guildId).modlog, { embeds: [embed(i.guildId, 'Secret review', `${title(c)} ${status} by <@${i.user.id}>`)] });
+    await i.editReply(`${title(c)} ${status}.`);
   });
 })();
 

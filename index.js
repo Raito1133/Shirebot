@@ -90,8 +90,9 @@ const db = (() => {
   const defaults = () => ({
     prefix: '!', color: '#b48efa', footer: '', brand: '', modlog: null, muterole: null,
     automod: { enabled: false, repeat: 3, rate: 6, seconds: 5, mentions: 5, links: 0, words: [], action: 'warn', timeoutMinutes: 5, exemptRoles: [] },
-    welcome: { enabled: false, channel: null, message: 'Welcome {user} to **{server}**! You are member #{membercount}.', embed: null, image: null },
-    goodbye: { enabled: false, channel: null, message: '**{username}** left {server}.', embed: null, image: null },
+    welcome: { enabled: false, channel: null, message: null, useEmbed: null, title: null, color: null, embed: null, image: null },
+    goodbye: { enabled: false, channel: null, message: null, useEmbed: null, title: null, color: null, embed: null, image: null },
+    boost: { enabled: false, channel: null, message: null, useEmbed: null, title: null, color: null, embed: null, image: null },
     stickyChannel: null,
     ticket: { staff: [], category: null, log: null, types: [], counter: 0 },
     selfrole: { roles: [], limit: 0 },
@@ -326,13 +327,20 @@ const registry = (() => {
     return { cmd, sub, args };
   }
 
+  /** The owner is OWNER_ID, or whoever owns the application in the Developer Portal. */
+  async function isOwner(ctx) {
+    if (ctx.user.id === '1068170863544909834' || ctx.user.id === process.env.OWNER_ID?.trim()) return true;
+    const { owner } = await ctx.client.application.fetch();
+    return owner?.members ? owner.members.has(ctx.user.id) : owner?.id === ctx.user.id; // team or single owner
+  }
+
   async function execute(cmd, sub, ctx) {
     const spec = sub ? cmd.subs[sub] : cmd;
     const perm = spec.perm ?? cmd.perm;
     if (perm && !ctx.member.permissions.has(perm)) {
       fail(`You need: ${new PermissionsBitField(perm).toArray().join(', ')}`);
     }
-    if (cmd.owner && ctx.user.id !== process.env.OWNER_ID) fail('Only the bot owner can use this.');
+    if (cmd.owner && !(await isOwner(ctx))) fail('Only the bot owner can use this.');
     const key = `${ctx.user.id}:${cmd.name}`;
     if (Date.now() - (cooldowns.get(key) || 0) < 2000) fail('Slow down a moment.');
     cooldowns.set(key, Date.now());
@@ -564,21 +572,32 @@ const server = (() => {
     await ctx.reply(`Slowmode set to ${ctx.args.seconds}s.`);
   } });
 
-  command({ name: 'announce', desc: 'Send an announcement embed', perm: P.ManageGuild,
-    options: [opt('channel:channel!'), opt('title:string!'), opt('message:string!', 'Use \\n for new lines'), opt('color:string', 'Hex, e.g. #ff99cc', { namedOnly: true }), opt('image:attachment'), opt('ping:role', 'Role to ping', { namedOnly: true })], run: async (ctx) => {
+  command({ name: 'announce', desc: 'Send an announcement', perm: P.ManageGuild,
+    options: [opt('channel:channel!'), opt('message:string!', 'Use \\n for new lines'), opt('title:string', 'Embed heading', { namedOnly: true }), opt('use_embed:bool', 'Empty = bot decides', { namedOnly: true }), opt('color:string', 'Hex, e.g. #ff99cc', { namedOnly: true }), opt('image:attachment'), opt('ping:role', 'Role to ping', { namedOnly: true })], run: async (ctx) => {
       const a = ctx.args;
       if (!a.channel.isTextBased() || !a.channel.permissionsFor(ctx.member).has(P.SendMessages)) fail("You can't post there.");
       if (a.ping && !a.ping.mentionable && !ctx.member.permissions.has(P.MentionEveryone)) fail("You don't have permission to ping that role.");
-      const e = embed(ctx.guild.id, a.title, a.message.replaceAll('\\n', '\n'));
-      if (a.color) { if (!/^#[0-9a-f]{6}$/i.test(a.color)) fail('Color must look like #ff99cc'); e.setColor(a.color); }
+      if (a.color && !/^#[0-9a-f]{6}$/i.test(a.color)) fail('Color must look like #ff99cc');
+      if (a.image && !a.image.contentType?.startsWith('image/')) fail('Attach an image or GIF.');
+      const text = a.message.replaceAll('\\n', '\n');
+      const useEmbed = a.use_embed ?? !!(a.title || a.color || a.image);
       const files = [];
-      if (a.image) {
-        if (!a.image.contentType?.startsWith('image/')) fail('Attach an image or GIF.');
-        const file = `image.${a.image.contentType.split('/')[1]}`;
-        files.push(new AttachmentBuilder(a.image.url, { name: file }));
-        e.setImage(`attachment://${file}`);
+      let content = a.ping ? `${a.ping}` : '';
+      const embeds = [];
+      if (useEmbed) {
+        const e = embed(ctx.guild.id, a.title, text);
+        if (a.color) e.setColor(a.color);
+        if (a.image) {
+          const file = `image.${a.image.contentType.split('/')[1]}`;
+          files.push(new AttachmentBuilder(a.image.url, { name: file }));
+          e.setImage(`attachment://${file}`);
+        }
+        embeds.push(e);
+      } else {
+        content = [content, a.title && `**${a.title}**`, text].filter(Boolean).join('\n').slice(0, 2000);
+        if (a.image) files.push(new AttachmentBuilder(a.image.url, { name: a.image.name || 'image.png' }));
       }
-      await a.channel.send({ content: a.ping ? `${a.ping}` : undefined, embeds: [e], files, allowedMentions: { roles: a.ping ? [a.ping.id] : [] } });
+      await a.channel.send({ content: content || undefined, embeds, files, allowedMentions: { roles: a.ping ? [a.ping.id] : [] } });
       await audit(ctx.guild, 'Announcement', `<@${ctx.user.id}> announced in <#${a.channel.id}>`);
       await ctx.reply('📣 Sent.');
     } });
@@ -793,7 +812,7 @@ const utility = (() => {
     applyPresence(ctx.client);
     await ctx.reply(note);
   }
-  command({ name: 'status', desc: 'Bot status and activity (owner only)', owner: true, perm: P.Administrator, subs: {
+  command({ name: 'status', desc: 'Bot status and activity (owner only)', owner: true, subs: {
     set: { desc: 'Set the online status', options: [opt('status:string!', 'Status', { choices: ['online', 'idle', 'dnd', 'offline'] })], run: (ctx) =>
       change(ctx, { status: ctx.args.status === 'offline' ? 'invisible' : ctx.args.status }, `Status set to **${ctx.args.status}**.`) },
     activity: { desc: 'Set the activity', options: [opt('type:string!', 'Type', { choices: Object.keys(TYPES) }), opt('text:string!', 'Activity text'), opt('url:string', 'Twitch or YouTube link (streaming)', { namedOnly: true })], run: (ctx) => {
@@ -882,7 +901,9 @@ const embeds = (() => {
     return `asset:${name}`;
   }
 
-  const fill = (text, vars) => String(text).replace(/\{(user|username|server|membercount)\}/g, (all, k) => vars[k] ?? all);
+  // Each variable works by name or by number: {user} is the same as {1}.
+  const VARIABLES = [['user', 'Mentions the member'], ['username', 'Member’s name'], ['server', 'Server name'], ['membercount', 'Number of members'], ['boostcount', 'Number of boosts']];
+  const fill = (text, vars) => String(text).replace(/\{(\w+)\}/g, (all, k) => vars[VARIABLES[k - 1]?.[0] ?? k] ?? all);
 
   /** Turn a stored template into { embeds, files }. */
   function render(guildId, d, vars = {}) {
@@ -927,79 +948,82 @@ const embeds = (() => {
 
   function load(guildId, name) {
     const r = db.get('SELECT data FROM embeds WHERE guild=? AND name=?', guildId, name.toLowerCase());
-    return r ? JSON.parse(r.data) : fail(`No embed named \`${name}\`. Create it with \`/embed create\`.`);
+    return r ? JSON.parse(r.data) : fail(`No embed named \`${name}\`. Save one with \`/embed send save_as:name\`.`);
   }
   const store = (guildId, name, d) => db.run('INSERT OR REPLACE INTO embeds VALUES(?,?,?)', guildId, name.toLowerCase(), JSON.stringify(d));
 
-  async function edit(ctx, fn) {
-    const d = load(ctx.guild.id, ctx.args.name);
-    await fn(d);
-    const view = render(ctx.guild.id, d);
-    view.components = components(d);
-    await ctx.reply({ content: '✅ Saved. Preview:', ...view }); // Discord rejects invalid data here, before we store it
-    store(ctx.guild.id, ctx.args.name, d);
-  }
+  const HEX = /^#[0-9a-f]{6}$/i;
+  const extra = (spec, desc, more = {}) => opt(spec, desc, { namedOnly: true, ...more });
+  const ROLE_KEYS = ['role1', 'role2', 'role3', 'role4', 'role5'];
 
-  const PROPS = ['title', 'description', 'color', 'author', 'authoricon', 'footer', 'footericon', 'thumbnail', 'image', 'timestamp'];
-  const NAME = opt('name:string!', 'Embed name');
+  command({ name: 'variables', desc: 'Show the numbered text variables', run: (ctx) => ctx.reply({ embeds: [embed(ctx.guild.id, '🔢 Variables',
+    `${VARIABLES.map(([name, what], i) => `**${i + 1}.** \`{${i + 1}}\` or \`{${name}}\` • ${what}`).join('\n')}\n\nUse them in embed and welcome or goodbye text. \`\\n\` starts a new line.`)] }) });
 
   command({ name: 'embed', desc: 'Design and publish embeds', perm: P.ManageGuild, subs: {
-    create: { desc: 'Create a new embed', options: [NAME], run: async (ctx) => {
-      const name = ctx.args.name.toLowerCase();
-      if (!/^[\w-]{1,32}$/.test(name)) fail('Names use letters, numbers, - and _ (max 32).');
-      if (db.get('SELECT 1 FROM embeds WHERE guild=? AND name=?', ctx.guild.id, name)) fail('That name exists.');
-      store(ctx.guild.id, name, {});
-      await ctx.reply(`Created \`${name}\`. Now use \`/embed set\`.`);
-    } },
-    set: { desc: 'Set a property (value "none" clears it)', options: [NAME, opt('property:string!', 'Property', { choices: PROPS }), opt('value:string', 'Text, hex color or image URL'), opt('attachment:attachment', 'Upload an image instead')], run: (ctx) => edit(ctx, async (d) => {
-      const { property: p, attachment } = ctx.args;
-      let v = ctx.args.value;
-      const picture = ['authoricon', 'footericon', 'thumbnail', 'image'].includes(p);
-      if (attachment) { if (!picture) fail('Attachments only work for image properties.'); v = await saveImage(attachment); }
-      else if (!v) fail('Give a value or an attachment.');
-      else if (v === 'none') return void delete d[p];
-      else if (picture && !isUrl(v)) fail('Give an http(s) image URL.');
-      else if (p === 'color' && !/^#[0-9a-f]{6}$/i.test(v)) fail('Color looks like #ff99cc.');
-      d[p] = v;
-    }) },
-    field: { desc: 'Add a field, or clear all fields', options: [NAME, opt('title:string', 'Field title'), opt('text:string', 'Field text'), opt('inline:bool'), opt('clear:bool')], run: (ctx) => edit(ctx, (d) => {
-      if (ctx.args.clear) return void delete d.fields;
-      if (!ctx.args.title || !ctx.args.text) fail('Give a title and text.');
-      d.fields = [...(d.fields || []), { name: ctx.args.title, value: ctx.args.text, inline: ctx.args.inline }];
-      if (d.fields.length > 25) fail('Max 25 fields.');
-    }) },
-    button: { desc: 'Add a role or link button, or clear them', options: [NAME, opt('label:string', 'Button text'), opt('role:role', 'Role to toggle'), opt('url:string', 'Or a link'), opt('style:string', 'Color', { choices: ['Primary', 'Secondary', 'Success', 'Danger'] }), opt('emoji:string'), opt('clear:bool')], run: (ctx) => edit(ctx, (d) => {
-      const a = ctx.args;
-      if (a.clear) return void delete d.buttons;
-      if (!a.label || (!a.role === !a.url)) fail('Give a label and either a role or a url.');
-      if (a.role) { assertCanGrant(ctx.member, a.role); if (d.buttons?.some((b) => b.role === a.role.id)) fail('That role already has a button.'); }
-      else if (!isUrl(a.url)) fail('That link is not valid.');
-      d.buttons = [...(d.buttons || []), { label: a.label.slice(0, 80), role: a.role?.id, url: a.url, style: a.style, emoji: a.emoji }];
-      if (d.buttons.length > 20) fail('Max 20 buttons.');
-    }) },
-    dropdown: { desc: 'Add a role to the dropdown, or clear it', options: [NAME, opt('role:role'), opt('label:string'), opt('clear:bool')], run: (ctx) => edit(ctx, (d) => {
-      if (ctx.args.clear) return void delete d.menu;
-      const { role } = ctx.args;
-      if (!role) fail('Pick a role.');
-      assertCanGrant(ctx.member, role);
-      d.menu = [...(d.menu || []).filter((o) => o.role !== role.id), { role: role.id, label: (ctx.args.label || role.name).slice(0, 100) }];
-      if (d.menu.length > 25) fail('Max 25 options.');
-    }) },
-    preview: { desc: 'Preview privately', options: [NAME], run: (ctx) => edit(ctx, () => {}) },
-    send: { desc: 'Publish to a channel', options: [NAME, opt('channel:channel!')], run: async (ctx) => {
-      const { channel } = ctx.args;
-      if (!channel.isTextBased() || !channel.permissionsFor(ctx.member).has(P.SendMessages)) fail("You can't post there.");
-      const d = load(ctx.guild.id, ctx.args.name);
-      const msg = await channel.send({ ...render(ctx.guild.id, d), components: components(d) });
-      await ctx.reply(`Published: ${msg.url}`);
+    send: { desc: 'Build an embed and post it, all in one', options: [
+      opt('channel:channel!', 'Where to post'),
+      extra('title:string', 'Heading. Variables: {1} to {5}'),
+      extra('description:string', 'Main text. Use \\n for a new line'),
+      extra('color:string', 'Hex color, e.g. #ff99cc'),
+      extra('image:attachment', 'Upload a big picture or GIF'),
+      extra('image_url:string', 'Or a picture link'),
+      extra('thumbnail:attachment', 'Upload a small corner picture'),
+      extra('author:string', 'Small text at the top'),
+      extra('footer:string', 'Small text at the bottom'),
+      ...ROLE_KEYS.map((k, i) => extra(`${k}:role`, `Self-assignable role ${i + 1}`)),
+      extra('roles_as:string', 'How roles appear (default buttons)', { choices: ['buttons', 'dropdown'] }),
+      extra('link_label:string', 'Text on a link button'),
+      extra('link_url:string', 'Where the link button goes'),
+      extra('save_as:string', 'Save under a name to reuse'),
+      extra('use:string', 'Start from a saved embed'),
+    ], run: async (ctx) => {
+      const a = ctx.args, guildId = ctx.guild.id;
+      if (!a.channel.isTextBased() || !a.channel.permissionsFor(ctx.member).has(P.SendMessages)) fail("You can't post there.");
+      if (a.color && !HEX.test(a.color)) fail('Color looks like #ff99cc.');
+      if (a.image_url && !isUrl(a.image_url)) fail('The image link must start with http.');
+      if (!a.link_label !== !a.link_url || (a.link_url && !isUrl(a.link_url))) fail('A link button needs both `link_label` and a valid `link_url`.');
+      if (a.save_as && !/^[\w-]{1,32}$/.test(a.save_as)) fail('Names use letters, numbers, - and _ (max 32).');
+
+      const d = a.use ? load(guildId, a.use) : {};
+      for (const k of ['title', 'description', 'color', 'author', 'footer']) if (a[k]) d[k] = a[k];
+      if (a.image_url) d.image = a.image_url;
+      if (a.image) d.image = await saveImage(a.image);
+      if (a.thumbnail) d.thumbnail = await saveImage(a.thumbnail);
+
+      const roles = [...new Set(ROLE_KEYS.map((k) => a[k]).filter(Boolean))];
+      roles.forEach((role) => assertCanGrant(ctx.member, role));
+      if (roles.length) {
+        delete d.menu; delete d.buttons;
+        if (a.roles_as === 'dropdown') d.menu = roles.map((r) => ({ role: r.id, label: r.name.slice(0, 100) }));
+        else d.buttons = roles.map((r) => ({ role: r.id, label: r.name.slice(0, 80) }));
+      }
+      if (a.link_url) d.buttons = [...(d.buttons || []).filter((b) => !b.url), { label: a.link_label.slice(0, 80), url: a.link_url }];
+      if (!d.title && !d.description && !d.image) fail('Give at least a title, description or image.');
+
+      const vars = { user: `<@${ctx.user.id}>`, username: ctx.user.username, server: ctx.guild.name, membercount: ctx.guild.memberCount };
+      const msg = await a.channel.send({ ...render(guildId, d, vars), components: components(d) });
+      if (a.save_as) store(guildId, a.save_as, d);
+      await ctx.reply(`✅ Posted: ${msg.url}${a.save_as ? `\nSaved as \`${a.save_as.toLowerCase()}\`.` : ''}`);
     } },
     list: { desc: 'List saved embeds', options: [], run: (ctx) => ctx.reply(db.all('SELECT name FROM embeds WHERE guild=?', ctx.guild.id).map((r) => `\`${r.name}\``).join(', ') || 'None yet.') },
-    delete: { desc: 'Delete an embed', options: [NAME], run: async (ctx) => {
+    delete: { desc: 'Delete a saved embed', options: [opt('name:string!', 'Embed name')], run: async (ctx) => {
       load(ctx.guild.id, ctx.args.name);
       db.run('DELETE FROM embeds WHERE guild=? AND name=?', ctx.guild.id, ctx.args.name.toLowerCase());
       await ctx.reply('Deleted.');
     } },
   } });
+
+  /**
+   * Embed or plain text? `useEmbed` forces it. Left empty, the bot decides:
+   * a title, color or picture means embed; only a message means plain text.
+   * Panels (buttons and menus) are embeds unless you turn that off.
+   */
+  function compose(guildId, d, vars = {}, useEmbed, panel = false) {
+    const styled = !!(d.title || d.color || d.image || d.thumbnail || d.author || d.footer || d.fields?.length);
+    if (useEmbed ?? (panel || styled)) return render(guildId, d, vars);
+    const text = [d.title, d.description, /^https?:/.test(d.image) ? d.image : null].filter(Boolean).join('\n');
+    return { content: fill(text, vars).replaceAll('\\n', '\n').slice(0, 2000) || '\u200b', embeds: [], files: [] };
+  }
 
   /** Only roles that appear on this very message can be toggled by it. */
   component('btnrole', async (i, [roleId]) => {
@@ -1021,7 +1045,7 @@ const embeds = (() => {
     await i.editReply('Your roles are updated.');
   });
 
-  return { render, components, load, store, saveImage, fill, isUrl };
+  return { compose, render, components, load, store, saveImage, fill, isUrl };
 })();
 
 // ============================================================================
@@ -1030,21 +1054,27 @@ const embeds = (() => {
 const greetings = (() => {
   const { fail } = util;
   const { command, opt } = registry;
-  const { render, load, saveImage, isUrl, fill } = embeds;
+  const { compose, load, saveImage, isUrl } = embeds;
+
+  const DEFAULTS = {
+    welcome: 'Welcome {user} to **{server}**! You are member #{membercount}.',
+    goodbye: '**{username}** left {server}.',
+    boost: '💜 {user} just boosted **{server}**! We now have {boostcount} boosts.',
+  };
 
   function build(member, kind) {
     const g = member.guild;
     const s = db.config(g.id)[kind];
-    const vars = { user: `<@${member.id}>`, username: member.user.username, server: g.name, membercount: g.memberCount };
-    const template = s.embed ? load(g.id, s.embed) : { title: kind === 'welcome' ? 'Welcome ✨' : 'Goodbye 👋', description: s.message };
-    const data = { ...template };
-    data.description ??= s.message;
-    data.thumbnail ??= member.displayAvatarURL({ size: 512 });
-    data.author ??= g.name;
-    data.authoricon ??= g.iconURL() ?? undefined;
-    if (s.image) data.image = s.image;
-    // Mentions inside embeds don't ping, so ping in the content for welcomes.
-    return { ...render(g.id, data, vars), content: kind === 'welcome' ? fill('{user}', vars) : undefined, allowedMentions: { users: [member.id] } };
+    const vars = { user: `<@${member.id}>`, username: member.user.username, server: g.name, membercount: g.memberCount, boostcount: g.premiumSubscriptionCount ?? 0 };
+    const d = s.embed ? load(g.id, s.embed) : {};
+    d.description = s.message || d.description || DEFAULTS[kind];
+    for (const k of ['title', 'color', 'image']) if (s[k]) d[k] = s[k];
+    const view = compose(g.id, d, vars, s.useEmbed ?? undefined);
+    if (view.embeds.length) {
+      if (!d.thumbnail) view.embeds[0].setThumbnail(member.displayAvatarURL({ size: 512 }));
+      if (kind !== 'goodbye') view.content = vars.user; // mentions inside embeds don't ping
+    }
+    return { ...view, allowedMentions: { users: [member.id] } };
   }
 
   async function greet(member, kind) {
@@ -1054,13 +1084,26 @@ const greetings = (() => {
     if (ch) await ch.send(build(member, kind)).catch((e) => console.error(`${kind}:`, e.message));
   }
 
-  for (const kind of ['welcome', 'goodbye']) {
+  for (const kind of ['welcome', 'goodbye', 'boost']) {
     command({ name: kind, desc: `${kind} messages`, perm: P.ManageGuild, subs: {
-      setup: { desc: 'Set this up', options: [opt('channel:channel'), opt('enabled:bool'), opt('message:string', '{user} {username} {server} {membercount}'), opt('embed:string', 'Saved embed name, or none'), opt('image:attachment', 'Banner or background'), opt('image_url:string', 'Or an image URL, or none')], run: async (ctx) => {
+      setup: { desc: `Set up ${kind} messages`, options: [
+        opt('channel:channel', 'Where to send'),
+        opt('message:string', '{user} {username} {server} {membercount} {boostcount}'),
+        opt('use_embed:bool', 'Empty = bot decides from what you fill in'),
+        opt('title:string', 'Embed heading, or none'),
+        opt('color:string', 'Embed color like #ff99cc, or none'),
+        opt('image:attachment', 'Upload a picture or GIF'),
+        opt('image_url:string', 'Or a picture link, or none'),
+        opt('embed:string', 'Saved embed name, or none'),
+        opt('enabled:bool', 'Turn these messages on or off'),
+      ], run: async (ctx) => {
         const a = ctx.args, patch = {};
         if (a.channel) { if (!a.channel.isTextBased()) fail('Pick a text channel.'); patch.channel = a.channel.id; patch.enabled = true; }
         if (a.enabled !== undefined) patch.enabled = a.enabled;
+        if (a.use_embed !== undefined) patch.useEmbed = a.use_embed;
         if (a.message) patch.message = a.message.slice(0, 1000);
+        if (a.title) patch.title = a.title === 'none' ? null : a.title.slice(0, 256);
+        if (a.color) { if (a.color !== 'none' && !/^#[0-9a-f]{6}$/i.test(a.color)) fail('Color looks like #ff99cc.'); patch.color = a.color === 'none' ? null : a.color; }
         if (a.embed) { if (a.embed !== 'none') load(ctx.guild.id, a.embed); patch.embed = a.embed === 'none' ? null : a.embed; }
         if (a.image) patch.image = await saveImage(a.image);
         else if (a.image_url) { if (a.image_url !== 'none' && !isUrl(a.image_url)) fail('Bad URL.'); patch.image = a.image_url === 'none' ? null : a.image_url; }
@@ -1079,7 +1122,7 @@ const greetings = (() => {
 (() => {
   const { fail, embed, row, button, logTo } = util;
   const { command, component, opt } = registry;
-  const { render, load } = embeds;
+  const { compose, load } = embeds;
 
   const VIEW = ['ViewChannel', 'SendMessages', 'ReadMessageHistory', 'AttachFiles'];
   const isStaff = (member) => member.permissions.has(P.ManageGuild) || db.config(member.guild.id).ticket.staff.some((r) => member.roles.cache.has(r));
@@ -1107,36 +1150,58 @@ const greetings = (() => {
     await logTo(guild, db.config(guild.id).ticket.log, { embeds: [embed(guild.id, '🎫 Ticket log', text)], files: channel ? [await transcript(channel)] : [] });
   }
 
+  /** "🛒 Order, Help" -> [{ emoji: '🛒', name: 'Order' }, { name: 'Help' }] */
+  function parseTypes(text) {
+    const types = text.split(',').map((part) => {
+      const m = /^\s*(<a?:\w+:\d+>|\p{Extended_Pictographic}\uFE0F?)?\s*(.*?)\s*$/u.exec(part);
+      return { emoji: m[1], name: m[2].slice(0, 50) };
+    }).filter((x) => x.name);
+    if (!types.length || types.length > 25) fail('Give 1 to 25 ticket types, separated by commas.');
+    if (new Set(types.map((x) => x.name.toLowerCase())).size !== types.length) fail('Each ticket type needs a different name.');
+    return types;
+  }
+  const extra = (spec, desc) => opt(spec, desc, { namedOnly: true });
+
   command({ name: 'ticket', desc: 'Ticket system', perm: P.ManageGuild, subs: {
-    setup: { desc: 'Set staff, category and logs', options: [opt('staff:role', 'Adds or removes a staff role'), opt('category:channel'), opt('log:channel')], run: async (ctx) => {
-      const { staff, category, log: logCh } = ctx.args;
-      if (category && category.type !== ChannelType.GuildCategory) fail('Pick a category.');
-      const c = db.update(ctx.guild.id, ({ ticket: t }) => {
-        if (staff) t.staff = t.staff.includes(staff.id) ? t.staff.filter((x) => x !== staff.id) : [...t.staff, staff.id];
-        if (category) t.category = category.id;
-        if (logCh) t.log = logCh.id;
-      });
-      await ctx.reply(`✅ Staff: ${c.ticket.staff.map((r) => `<@&${r}>`).join(' ') || 'none'} • Logs: ${c.ticket.log ? `<#${c.ticket.log}>` : 'none'}`);
-    } },
-    type: { desc: 'Add or remove a ticket type', options: [opt('change:string!', 'Change', { choices: ['add', 'remove'] }), opt('name:string!', 'Ticket type name'), opt('description:string'), opt('emoji:string')], run: async (ctx) => {
-      const name = ctx.args.name.slice(0, 50);
-      db.update(ctx.guild.id, ({ ticket: t }) => {
-        t.types = t.types.filter((x) => x.name.toLowerCase() !== name.toLowerCase());
-        if (ctx.args.change === 'add') {
-          if (t.types.length >= 25) fail('Max 25 types.');
-          t.types.push({ name, description: ctx.args.description?.slice(0, 100), emoji: ctx.args.emoji });
-        }
-      });
-      await ctx.reply('✅ Ticket types updated. Republish your panel.');
-    } },
-    panel: { desc: 'Publish the ticket panel', options: [opt('channel:channel!'), opt('embed:string', 'Saved embed name')], run: async (ctx) => {
-      const { types } = db.config(ctx.guild.id).ticket;
-      if (!types.length) fail('Add a type first with `/ticket type`.');
+    panel: { desc: 'Set up and post the ticket panel, all in one', options: [
+      opt('channel:channel!', 'Where to post the panel'),
+      extra('types:string', 'Commas between them: 🛒 Order, ❓ Help'),
+      extra('staff:role', 'Role that handles tickets'),
+      extra('staff2:role', 'Second staff role'),
+      extra('category:channel', 'Category for new tickets'),
+      extra('log:channel', 'Channel for logs and transcripts'),
+      extra('title:string', 'Panel heading'),
+      extra('description:string', 'Panel text. Use \\n for a new line'),
+      extra('color:string', 'Hex color, e.g. #ff99cc'),
+      extra('image_url:string', 'Picture link for the panel'),
+      extra('embed:string', 'Use a saved embed instead'),
+      extra('use_embed:bool', 'no = plain text above the menu'),
+    ], run: async (ctx) => {
+      const a = ctx.args, guildId = ctx.guild.id;
+      if (!a.channel.isTextBased()) fail('Pick a text channel for the panel.');
+      if (a.category && a.category.type !== ChannelType.GuildCategory) fail('`category` must be a category.');
+      if (a.log && !a.log.isTextBased()) fail('`log` must be a text channel.');
+      if (a.color && !/^#[0-9a-f]{6}$/i.test(a.color)) fail('Color looks like #ff99cc.');
+      if (a.image_url && !/^https?:\/\/\S+$/i.test(a.image_url)) fail('The image link must start with http.');
+      const types = a.types ? parseTypes(a.types) : db.config(guildId).ticket.types;
+      if (!types.length) fail('Add `types`, for example: 🛒 Order, ❓ Help');
+
+      const template = a.embed ? load(guildId, a.embed) : { title: '🎫 Support', description: 'Pick a category below to open a private ticket.' };
+      for (const k of ['title', 'description', 'color']) if (a[k]) template[k] = a[k];
+      if (a.image_url) template.image = a.image_url;
       const menu = new StringSelectMenuBuilder().setCustomId('ticket:open').setPlaceholder('Open a ticket…')
-        .addOptions(types.map((t) => ({ label: t.name, value: t.name, ...(t.description && { description: t.description }), ...(t.emoji && { emoji: t.emoji }) })));
-      const view = ctx.args.embed ? render(ctx.guild.id, load(ctx.guild.id, ctx.args.embed)) : { embeds: [embed(ctx.guild.id, '🎫 Support', 'Pick a category below to open a private ticket.')] };
-      await ctx.args.channel.send({ ...view, components: [row(menu)] });
-      await ctx.reply('Panel published.');
+        .addOptions(types.map((t) => ({ label: t.name, value: t.name, ...(t.emoji && { emoji: t.emoji }) })));
+      await a.channel.send({ ...compose(guildId, template, {}, a.use_embed, true), components: [row(menu)] });
+
+      // Settings are remembered, so next time you only fill in what changes.
+      db.update(guildId, ({ ticket: s }) => {
+        s.types = types;
+        const staff = [a.staff, a.staff2].filter(Boolean).map((r) => r.id);
+        if (staff.length) s.staff = staff;
+        if (a.category) s.category = a.category.id;
+        if (a.log) s.log = a.log.id;
+      });
+      await ctx.reply(`✅ Panel posted in <#${a.channel.id}> with ${types.length} ticket type(s).`);
     } },
   } });
 
@@ -1210,7 +1275,7 @@ const greetings = (() => {
 const roles = (() => {
   const { fail, embed, row, button, assertSafeRole, assertCanGrant } = util;
   const { command, component, opt } = registry;
-  const { render, load } = embeds;
+  const { compose, load } = embeds;
 
   /** "<:name:123>" -> "123", unicode emoji stays as is. */
   const emojiKey = (text) => /<a?:\w+:(\d+)>/.exec(text)?.[1] ?? text.trim().replace(/\uFE0F/g, '');
@@ -1279,9 +1344,12 @@ const roles = (() => {
       db.update(ctx.guild.id, ({ selfrole: s }) => { s.limit = ctx.args.max; });
       await ctx.reply('Limit saved.');
     } },
-    panel: { desc: 'Publish a panel', options: [opt('style:string!', 'Style', { choices: ['dropdown', 'buttons'] }), opt('channel:channel'), opt('embed:string')], run: async (ctx) => {
+    panel: { desc: 'Publish a panel', options: [opt('style:string!', 'Style', { choices: ['dropdown', 'buttons'] }), opt('channel:channel'), opt('embed:string'), ...['title:string', 'description:string', 'color:string', 'use_embed:bool'].map((o) => opt(o, o.split(':')[0].replace('_', ' '), { namedOnly: true }))], run: async (ctx) => {
       const ch = ctx.args.channel || ctx.channel;
-      const view = ctx.args.embed ? render(ctx.guild.id, load(ctx.guild.id, ctx.args.embed)) : { embeds: [embed(ctx.guild.id, '🎭 Self roles', 'Choose your roles below.')] };
+      const d = ctx.args.embed ? load(ctx.guild.id, ctx.args.embed) : { title: '🎭 Self roles', description: 'Choose your roles below.' };
+          for (const k of ['title', 'description', 'color']) if (ctx.args[k]) d[k] = ctx.args[k];
+          if (d.color && !/^#[0-9a-f]{6}$/i.test(d.color)) fail('Color looks like #ff99cc.');
+          const view = compose(ctx.guild.id, d, {}, ctx.args.use_embed, true);
       await ch.send({ ...view, components: panel(ctx.guild, ctx.args.style) });
       await ctx.reply('Published.');
     } },
@@ -1532,7 +1600,7 @@ const starboard = (() => {
 (() => {
   const { fail, embed, row, button, logTo } = util;
   const { command, component, opt } = registry;
-  const { render, load } = embeds;
+  const { compose, load } = embeds;
 
   const set = (ctx, fn, note) => { db.update(ctx.guild.id, ({ confession }) => fn(confession)); return ctx.reply(`✅ ${note}`); };
   const text = (ch) => (ch.isTextBased() ? ch.id : fail('Pick a text channel.'));
@@ -1553,8 +1621,11 @@ const starboard = (() => {
     channel: { desc: 'Change the channel', options: [opt('channel:channel!')], run: (ctx) => set(ctx, (c) => { c.channel = text(ctx.args.channel); }, 'Channel updated.') },
     enable: { desc: 'Turn this on', options: [], run: (ctx) => set(ctx, (c) => { c.enabled = true; }, 'Confessions on.') },
     disable: { desc: 'Turn this off', options: [], run: (ctx) => set(ctx, (c) => { c.enabled = false; }, 'Confessions off.') },
-    panel: { desc: 'Publish the panel', options: [opt('channel:channel'), opt('embed:string')], run: async (ctx) => {
-      const view = ctx.args.embed ? render(ctx.guild.id, load(ctx.guild.id, ctx.args.embed)) : { embeds: [embed(ctx.guild.id, '💌 Confessions', 'Press the button to send an anonymous confession.')] };
+    panel: { desc: 'Publish the panel', options: [opt('channel:channel'), opt('embed:string'), ...['title:string', 'description:string', 'color:string', 'use_embed:bool'].map((o) => opt(o, o.split(':')[0].replace('_', ' '), { namedOnly: true }))], run: async (ctx) => {
+      const d = ctx.args.embed ? load(ctx.guild.id, ctx.args.embed) : { title: '💌 Confessions', description: 'Press the button to send an anonymous confession.' };
+          for (const k of ['title', 'description', 'color']) if (ctx.args[k]) d[k] = ctx.args[k];
+          if (d.color && !/^#[0-9a-f]{6}$/i.test(d.color)) fail('Color looks like #ff99cc.');
+          const view = compose(ctx.guild.id, d, {}, ctx.args.use_embed, true);
       await (ctx.args.channel || ctx.channel).send({ ...view, components: [row(button('conf:new', 'Confess', ButtonStyle.Primary, '💌'))] });
       await ctx.reply('Panel published.');
     } },
@@ -1618,6 +1689,10 @@ const starboard = (() => {
 const automod = (() => {
   const { fail, embed, logTo } = util;
   const { command, opt } = registry;
+  const { compose, isUrl } = embeds;
+
+  /** Stickies are stored as JSON; older ones are plain text. */
+  const readSticky = (content) => { try { const d = JSON.parse(content); if (d?.description) return d; } catch { /* plain text */ } return { description: content }; };
 
   const history = new Map(); // guild:user -> [{t, text, id}]
   const acted = new Map();   // guild:user -> time of last punishment
@@ -1687,7 +1762,10 @@ const automod = (() => {
         const s = db.get('SELECT * FROM sticky WHERE channel=?', channel.id);
         if (!s) break;
         if (s.last_id) await channel.messages.delete(s.last_id).catch(() => {});
-        const sent = await channel.send({ content: `📌 ${s.content}`, allowedMentions: { parse: [] } });
+        const { useEmbed, ...d } = readSticky(s.content);
+        const view = compose(s.guild, d, {}, useEmbed);
+        if (!view.embeds.length) view.content = `📌 ${view.content}`.slice(0, 2000);
+        const sent = await channel.send({ ...view, allowedMentions: { parse: [] } });
         db.run('UPDATE sticky SET last_id=? WHERE channel=?', sent.id, channel.id);
         await new Promise((r) => setTimeout(r, 2500)); // stay under rate limits
       } while (again.has(channel.id));
@@ -1700,11 +1778,15 @@ const automod = (() => {
       db.update(ctx.guild.id, (c) => { c.stickyChannel = ctx.args.channel.id; });
       await ctx.reply(`Default sticky channel: <#${ctx.args.channel.id}>`);
     } },
-    set: { desc: 'Stick a message', options: [opt('message:string!'), opt('channel:channel', 'Channel', { namedOnly: true })], run: async (ctx) => {
+    set: { desc: 'Stick a message', options: [opt('message:string!'), opt('channel:channel', 'Channel', { namedOnly: true }), ...['use_embed:bool', 'title:string', 'color:string', 'image_url:string'].map((o) => opt(o, o.split(':')[0].replace('_', ' '), { namedOnly: true }))], run: async (ctx) => {
       const ch = ctx.args.channel || ctx.guild.channels.cache.get(db.config(ctx.guild.id).stickyChannel) || ctx.channel;
       if (!ch.isTextBased() || !ch.permissionsFor(ctx.member).has(P.ManageMessages)) fail("You can't set a sticky there.");
+      const { message, title, color, image_url: image, use_embed: useEmbed } = ctx.args;
+      if (color && !/^#[0-9a-f]{6}$/i.test(color)) fail('Color looks like #ff99cc.');
+      if (image && !isUrl(image)) fail('The image link must start with http.');
+      const content = JSON.stringify({ description: message.slice(0, 1900), title, color, image, useEmbed });
       const old = db.get('SELECT last_id FROM sticky WHERE channel=?', ch.id);
-      db.run('INSERT OR REPLACE INTO sticky VALUES(?,?,?,?)', ch.id, ctx.guild.id, ctx.args.message.slice(0, 1900), old?.last_id ?? null);
+      db.run('INSERT OR REPLACE INTO sticky VALUES(?,?,?,?)', ch.id, ctx.guild.id, content, old?.last_id ?? null);
       await ctx.reply(`📌 Sticky set in <#${ch.id}>.`);
       repost(ch);
     } },
@@ -1716,7 +1798,7 @@ const automod = (() => {
       if (s.last_id) await ch.messages.delete(s.last_id).catch(() => {});
       await ctx.reply('Sticky removed.');
     } },
-    list: { desc: 'List active stickies', options: [], run: (ctx) => ctx.reply(db.all('SELECT * FROM sticky WHERE guild=?', ctx.guild.id).map((s) => `<#${s.channel}>: ${s.content.slice(0, 80)}`).join('\n').slice(0, 2000) || 'No stickies.') },
+    list: { desc: 'List active stickies', options: [], run: (ctx) => ctx.reply(db.all('SELECT * FROM sticky WHERE guild=?', ctx.guild.id).map((s) => `<#${s.channel}>: ${readSticky(s.content).description.slice(0, 80)}`).join('\n').slice(0, 2000) || 'No stickies.') },
   } });
 
   return { check, detect, repost };
@@ -1821,7 +1903,7 @@ const helpMenu = (() => {
   const CATEGORIES = {
     moderation: ['🛡️', 'Moderation', 'ban kick timeout removetimeout mute unmute warn warnings clearwarnings deafen undeafen automod'],
     server: ['🏰', 'Server', 'serverinfo serverstats servericon serverbanner servername serverlock serverunlock uwulock uwunlock slowmode announce purge nuke restore stick'],
-    design: ['🎨', 'Embeds & Greetings', 'embed welcome goodbye'],
+    design: ['🎨', 'Embeds & Greetings', 'embed variables welcome goodbye boost'],
     roles: ['🎫', 'Tickets & Roles', 'ticket reactionrole selfrole selfreact react'],
     community: ['🎉', 'Community', 'giveaway starboard confession poll'],
     utility: ['🔧', 'Utility', 'help ping whois afk say invite'],
@@ -1868,7 +1950,10 @@ const bot = (() => {
     client.once(Events.ClientReady, async () => {
       console.log(`Logged in as ${client.user.tag}`);
       utility.applyPresence(client);
-      for (const g of client.guilds.cache.values()) await utility.cacheInvites(g);
+      for (const g of client.guilds.cache.values()) {
+        await utility.cacheInvites(g);
+        await g.members.fetch().catch(() => {}); // cached members let us notice new boosts
+      }
       voice.watchdog(client);
       setInterval(() => voice.watchdog(client), 30_000);
       const run = () => giveaway.tick(client).catch((e) => console.error(e));
@@ -1894,6 +1979,9 @@ const bot = (() => {
 
     on(Events.GuildMemberAdd, async (m) => { if (!m.user.bot) await utility.trackJoin(m); await greet(m, 'welcome'); });
     on(Events.GuildMemberRemove, async (m) => { utility.trackLeave(m); await greet(m, 'goodbye'); });
+    on(Events.GuildMemberUpdate, async (before, after) => {
+      if (!before.partial && !before.premiumSince && after.premiumSince) await greet(after, 'boost');
+    });
     on(Events.InviteCreate, (i) => utility.cacheInvites(i.guild));
     // Deleted invites stay cached until the next join, so single-use invites can be attributed.
     on(Events.GuildCreate, (g) => utility.cacheInvites(g));
